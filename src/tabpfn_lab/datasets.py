@@ -129,13 +129,17 @@ def _load_cached(key: tuple):
         kwargs = {"as_frame": True, "parser": "auto"}
         if spec.get("target"):
             kwargs["target_column"] = str(spec["target"])
-        if "data_id" in spec:
-            bunch = fetch_openml(data_id=int(spec["data_id"]), **kwargs)
-        else:
-            bunch = fetch_openml(name=spec["name"], version=spec.get("version", "active"), **kwargs)
-        X = dataframe_to_numeric(bunch.data)
-        OPENML_NAMES[spec["name"]] = str((getattr(bunch, "details", None) or {}).get("name", ""))
-        y = bunch.target.to_numpy()
+        try:
+            if "data_id" in spec:
+                bunch = fetch_openml(data_id=int(spec["data_id"]), **kwargs)
+            else:
+                bunch = fetch_openml(name=spec["name"], version=spec.get("version", "active"), **kwargs)
+            data, target, oml_name = bunch.data, bunch.target, (getattr(bunch, "details", None) or {}).get("name", "")
+        except Exception as e:  # newer OpenML datasets (e.g. TabArena) have no ARFF file: sklearn gets HTTP 404
+            data, target, oml_name = _fetch_openml_parquet(spec, e)
+        X = dataframe_to_numeric(data)
+        OPENML_NAMES[spec["name"]] = str(oml_name)
+        y = target.to_numpy()
         if task == "regression":
             y = y.astype(float)
         else:
@@ -151,6 +155,25 @@ def _load_cached(key: tuple):
         X, y = X[sel], y[sel]
     X.setflags(write=False)
     return X, y, task
+
+
+def _fetch_openml_parquet(spec: dict, cause: Exception):
+    """Fallback when sklearn's ARFF download fails: the `openml` package downloads the dataset's Parquet file.
+    Returns (features DataFrame, target Series, OpenML name). Datasets that sklearn loads never come here, so their
+    data stays as before."""
+    try:
+        import openml
+    except ImportError:
+        raise RuntimeError(f"sklearn could not download {spec['name']!r} ({type(cause).__name__}: {cause}); "
+                           "newer OpenML datasets need the openml package: pip install -e '.[openml]'") from cause  # fmt: skip
+    ref = int(spec["data_id"]) if "data_id" in spec else spec["name"]
+    version = None if "data_id" in spec or spec.get("version", "active") == "active" else int(spec["version"])
+    ds = openml.datasets.get_dataset(ref, version=version, download_data=True, download_qualities=False, download_features_meta_data=False)
+    target = str(spec.get("target") or ds.default_target_attribute)
+    data, y, _, _ = ds.get_data(target=target)
+    if y is None:
+        raise ValueError(f"{spec['name']!r}: OpenML returned no target column {target!r}")
+    return data, y, ds.name
 
 
 OPENML_NAMES: dict[str, str] = {}  # config name -> the name OpenML gives the data_id that was loaded
