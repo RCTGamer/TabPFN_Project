@@ -19,12 +19,12 @@ n_estimators: 2
 aggregator: mean
 budget_fractions: [0.1]
 budget_absolute: []
-coreset_methods: [full, knn, crumb_paper, micp, random]
+coreset_methods: [full, knn, crumb_paper, micp, random, experts_full_default, experts_full]
 coreset_kwargs:
   crumb_paper: {n_groups: 4}
 learning_curve_points: 0
-baseline: crumb_paper
-rank_reference: crumb_paper
+baseline: experts_full
+rank_reference: experts_full
 combined_aggregators: []
 cache_dir: null
 log_dir: results/logs

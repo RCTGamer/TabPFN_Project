@@ -6,10 +6,18 @@
 # Methods (src/tabpfn_lab/routing.py): full = full context (upper bound), knn = per-query k-NN (one fit per test
 # query), crumb_paper = CRUMB (K = 20 test clusters, RFF D = 64, B = 50), micp = MICP routing (gamma = 1, no
 # fine-tuning), random = uniform subsampling. All ensemble members share each context, as with an unmodified model.
+# Ours (experiments.py): mixture of contexts, i.e. training rows clustered into about 2 N / n clusters in a
+# supervised-importance-weighted space, one n-row context each; a row is predicted by the n_estimators experts nearest
+# its nearest centre (one estimator per context), blended by a softmax gate over distances. experts_full_default: gate
+# temperature = median heuristic, contexts from all training rows. experts_full: temperature fitted on a held-out 20%
+# of the training rows (at most 2000); also writes +heuristic and +hard rows (same experts), not in the rank table.
+# The rank table compares every method with experts_full; `analyze --reference experts_full_default` for the other.
 # Protocol as in the paper: 80/20 split, about 200 test queries per seed (test_max), 10 seeds that drive both the
 # split and the selection (joint_seeds). train_max 100000 is inferred from the paper's N column (no dataset above
 # about 100k rows); the paper states that cap only for its large-dataset runs.
 # Single-estimator version of crumb_bench_tabarena.yaml (same datasets, seeds and splits; n_estimators 1).
+# With one estimator each row has one expert, so there is no mixture: experts_full and experts_full_default are
+# the same method (nearest training cluster, contexts from all training rows) and give identical rows.
 # Dataset ids and targets: curated_tabarena_dataset_metadata.csv from the tabarena 0.1.0 package. Check them on the
 # server first: python -m tabpfn_lab.cli datasets --config configs/crumb_bench_tabarena.yaml
 # These datasets are the paper's benchmark, not ours to tune on; houses is also one of our dev datasets.
@@ -78,11 +86,11 @@ n_estimators: 1
 aggregator: mean
 budget_fractions: [0.1]
 budget_absolute: []
-coreset_methods: [full, knn, crumb_paper, micp, random]
+coreset_methods: [full, knn, crumb_paper, micp, random, experts_full_default, experts_full]
 coreset_kwargs: {}
 learning_curve_points: 0
-baseline: crumb_paper
-rank_reference: crumb_paper
+baseline: experts_full
+rank_reference: experts_full
 combined_aggregators: []
 cache_dir: null
 log_dir: results/logs

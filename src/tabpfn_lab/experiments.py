@@ -77,6 +77,9 @@ EXPERT_VARIANTS = {
 }
 # extra rows per variant: `+heuristic` is the untuned gate, `+hard` gives all the weight to the nearest expert
 EXPERT_ROWS = ["+heuristic", "+hard"]
+# The same experts with the gate at its default temperature (median heuristic, nothing fitted), so no training rows
+# are held out: the contexts come from all of them. Name -> the EXPERT_VARIANTS entry it shares the clustering with.
+DEFAULT_GATE_EXPERTS = {f"{m}_default": m for m in EXPERT_VARIANTS}
 
 
 def is_transductive(method: str) -> bool:
@@ -772,6 +775,8 @@ def _expert_results(cfg, ctx: Context, split: Split, method: str, budget: int, s
     E = max(_n_estimators_list(cfg))
     levels = cfg["quantile_levels"]
     max_clusters = int(kw.pop("max_clusters", 128))
+    if E == 1:  # one expert per row: no gate to fit, so no held-out slice either
+        return _all_rows_expert_results(cfg, ctx, split, method, method, budget, seed, max_clusters, [f"{method}{k}" for k in ("", *EXPERT_ROWS)])
     pool, val = cs.gate_holdout(y, seed, task, **kw)
     Xp, yp = X[pool], y[pool]
     plan = cs.expert_plan(Xp, yp, budget, E, seed, task, max_clusters=max_clusters, **EXPERT_VARIANTS[method])
@@ -805,6 +810,28 @@ def _expert_results(cfg, ctx: Context, split: Split, method: str, budget: int, s
     return results
 
 
+def _all_rows_expert_results(cfg, ctx: Context, split: Split, method: str, variant: str, budget: int, seed: int, max_clusters: int, rows):
+    """Experts on all training rows (no held-out slice) blended by the gate at its default temperature, the median
+    heuristic. With one estimator a row is predicted by its nearest expert alone. Returns one result per name in
+    `rows`, all the same prediction."""
+    task, X, y = split.task, split.X_train, split.y_train
+    E = max(_n_estimators_list(cfg))
+    levels = cfg["quantile_levels"]
+    plan = cs.expert_plan(X, y, budget, E, seed, task, max_clusters=max_clusters, **EXPERT_VARIANTS[variant])
+    home, d = cs.expert_route(plan, split.X_test)
+    groups = [(np.flatnonzero(home == g), [plan.contexts[j] for j in plan.neighbours[g]]) for g in np.unique(home)]
+    tag = f"{variant}:all_rows:{budget}:K{len(plan.centres)}"
+    out = _local_outputs(cfg, ctx, split, groups, tag, E, seed)
+    log.info("expert fit %s %s seed=%d clusters=%d fits=%d (default temperature, all training rows)", method, split.name, seed, len(plan.centres), len(groups))
+    w = cs.gate_weights(d, plan.tau0)
+    if task == "classification":
+        P = agg.agg_sample_weighted(out.logits, out.temperature, w=w)
+    else:
+        P = agg.agg_sample_weighted_mixture(out.probs, out.dist, levels, w=w)
+    m = _score(split, P, levels)
+    return [(r, m, "method") for r in rows]
+
+
 def evaluate_coreset(cfg, ctx: Context, split: Split, method: str, budget: int, seed: int, kwargs=None):
     """Select from the training split (local methods also group the test features, never test labels), fit the
     backend, aggregate, score on the untouched test labels.
@@ -822,6 +849,9 @@ def evaluate_coreset(cfg, ctx: Context, split: Split, method: str, budget: int, 
         return _tuned_gate_results(cfg, ctx, split, budget, seed, kw)
     if method in EXPERT_VARIANTS:
         return _expert_results(cfg, ctx, split, method, budget, seed, kw)
+    if method in DEFAULT_GATE_EXPERTS:
+        mc = int(kw.pop("max_clusters", 128))
+        return _all_rows_expert_results(cfg, ctx, split, method, DEFAULT_GATE_EXPERTS[method], budget, seed, mc, [method])
     if method == "full":
         out = ctx.outputs(split, X, y, E, seed, "full")
     elif method in BUILTIN_METHODS:

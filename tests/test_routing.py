@@ -145,9 +145,11 @@ def test_benchmark_smoke_run(tmp_path, capsys):
     assert ctx.split("syn_clf_a", 0).n_test == 40  # test_max
     res = cli.analyze(csv)
     t = res["ranks_f0.1"]
-    assert set(t["method"]) == {"full", "knn", "crumb_paper", "micp", "random"}
-    assert t.loc[t["method"] == "crumb_paper", "vs_reference"].item() == "reference"
-    assert abs(t["avg_rank"].sum() - 15) < 1e-9  # ranks 1..5 per group
+    assert set(t["method"]) == {"full", "knn", "crumb_paper", "micp", "random", "experts_full_default", "experts_full"}
+    assert t.loc[t["method"] == "experts_full", "vs_reference"].item() == "reference"
+    assert abs(t["avg_rank"].sum() - 28) < 1e-9  # ranks 1..7 per group
+    t2 = cli.analyze(csv, reference="crumb_paper")["ranks_f0.1"]
+    assert t2.loc[t2["method"] == "crumb_paper", "vs_reference"].item() == "reference"
     assert 20 < t.loc[t["method"] == "knn", "mean_fits"].item() <= 40  # one fit per test query (none for one-class contexts)
 
 
@@ -228,3 +230,39 @@ def test_tabpfn_model_cache_option(monkeypatch):
     assert os.environ["TABPFN_MODEL_CACHE_SIZE"] == "2"
     assert "model_cache_size" not in b.params() and "model_cache_size" not in b.extra  # not a model argument
     assert TabPFNBackend(version="3.5", device="cpu").params() == b.params()  # same cache keys with or without it
+
+
+def test_experts_in_benchmark_one_estimator_uses_all_training_rows(tmp_path, monkeypatch):
+    from tabpfn_lab import coresets as cs
+
+    cfg = experiments.normalize_config(_smoke_cfg(tmp_path, n_estimators=1), "coreset")
+    ctx = experiments.Context(cfg, None)
+    split = ctx.split("syn_clf_a", 0)
+    seen = []
+    real = cs.expert_plan
+    monkeypatch.setattr(experiments.cs, "expert_plan", lambda X, *a, **k: seen.append(len(X)) or real(X, *a, **k))
+    res = experiments.evaluate_coreset(cfg, ctx, split, "experts_full", 60, 0)
+    assert seen == [split.n_train]  # no held-out slice: there is no gate to fit
+    assert [r[0] for r in res] == ["experts_full", "experts_full+heuristic", "experts_full+hard"]
+    assert res[0][1] == res[1][1] == res[2][1]
+    assert not is_transductive("experts_full")
+
+
+@pytest.mark.parametrize("E", [1, 2])
+def test_default_temperature_experts_use_all_rows_and_the_heuristic(tmp_path, monkeypatch, E):
+    from tabpfn_lab import coresets as cs
+
+    cfg = experiments.normalize_config(_smoke_cfg(tmp_path, n_estimators=E), "coreset")
+    ctx = experiments.Context(cfg, None)
+    split = ctx.split("syn_clf_a", 0)
+    seen, fitted = [], []
+    real = cs.expert_plan
+    monkeypatch.setattr(experiments.cs, "expert_plan", lambda X, *a, **k: seen.append(len(X)) or real(X, *a, **k))
+    monkeypatch.setattr(experiments.cs, "fit_gate", lambda *a, **k: fitted.append(1))
+    res = experiments.evaluate_coreset(cfg, ctx, split, "experts_full_default", 60, 0)
+    assert seen == [split.n_train] and not fitted  # all training rows, nothing fitted
+    assert [r[0] for r in res] == ["experts_full_default"]
+    assert not is_transductive("experts_full_default")
+    if E == 1:  # one expert per row: the same prediction as experts_full
+        tuned = experiments.evaluate_coreset(cfg, ctx, split, "experts_full", 60, 0)
+        assert tuned[0][1] == res[0][1]

@@ -19,6 +19,14 @@ the ablations `crumb_exact`, `crumb_centroid_nn`, `crumb_voronoi`, `crumb_cluste
 is `random`. Each context is fitted once with all estimators and predicts only its routed test rows; a one-class
 context is predicted directly. The older `crumb`/`crumb_perest` in `coresets.py` are our adaptation (K = 8, PCA,
 class-coverage swaps), not the paper's method.
+- Our two methods in the benchmark (`experiments.py`), both mixture of contexts on `experts_full`'s clusters
+  (about 2 N / n clusters, importance-weighted space; a row is blended over the n_estimators experts nearest its
+  nearest centre, one estimator per context): `experts_full_default` (gate temperature = median heuristic, contexts
+  from all training rows) and `experts_full` (temperature fitted on a held-out 20% of the training rows). With one
+  estimator there is no mixture and both are the nearest expert on all training rows. Rank reference: `experts_full`;
+  `analyze --reference <method>` ranks against another. Experts pass contexts as per-estimator row lists
+  (`SUBSAMPLE_SAMPLES`); tabpfn fits each estimator's preprocessing on its own rows, only global cleaning/encoding
+  (and the regression target scaling) see all training rows. The paper's methods fit on the context rows directly.
 - Config options for the protocol: `test_max` (about 200 test queries), `train_max` (training-pool cap),
   `joint_seeds: true` (one seed drives split and selection), `rank_reference` (makes `analyze` print the paper's
   average-rank table and write `.analysis.ranks_<budget>.csv` and `.analysis.per_dataset_<budget>.csv`),
