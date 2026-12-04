@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import os
 import time
 import warnings
 from abc import ABC, abstractmethod
@@ -482,9 +483,15 @@ class TabPFNBackend(Backend):
 
     accepts_raw = True
 
-    def __init__(self, version="3.5", device="cuda", fit_mode="fit_preprocessors", inference_precision="auto", **extra):
+    def __init__(self, version="3.5", device="cuda", fit_mode="fit_preprocessors", inference_precision="auto", model_cache_size=0, **extra):
         if str(version) not in _VERSION_MAP:
             raise ValueError(f"unknown TabPFN version {version!r}; choose from {sorted(_VERSION_MAP)}")
+        # tabpfn keeps up to this many built models (weights loaded) in memory between fits (TABPFN_MODEL_CACHE_SIZE,
+        # read at every load; only used when fit_mode is not fit_with_cache). It saves the per-fit model build, which
+        # matters for methods with many fits per cell (per-query k-NN); predictions are unchanged, so it is not in params().
+        self.model_cache_size = int(model_cache_size or 0)
+        if self.model_cache_size > 0:
+            os.environ["TABPFN_MODEL_CACHE_SIZE"] = str(self.model_cache_size)
         self.version = str(version)
         self.device = device
         self.uses_gpu = not str(device).startswith("cpu")

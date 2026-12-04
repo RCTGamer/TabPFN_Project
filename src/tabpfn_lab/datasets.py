@@ -127,6 +127,8 @@ def _load_cached(key: tuple):
         from sklearn.datasets import fetch_openml
 
         kwargs = {"as_frame": True, "parser": "auto"}
+        if spec.get("target"):
+            kwargs["target_column"] = str(spec["target"])
         if "data_id" in spec:
             bunch = fetch_openml(data_id=int(spec["data_id"]), **kwargs)
         else:
@@ -159,7 +161,35 @@ def load_dataset(spec: dict):
     return _load_cached(_spec_key(spec))
 
 
-def load_split(spec: dict, split_seed: int, test_size: float = 0.3) -> Split:
+def load_split(spec: dict, split_seed: int, test_size: float = 0.3, train_max=None, test_max=None) -> Split:
     X, y, task = load_dataset(spec)
     s = make_split(np.array(X), y, task, test_size=test_size, seed=split_seed, name=spec["name"])
-    return s
+    return cap_split(s, train_max, test_max)
+
+
+def cap_split(s: Split, train_max=None, test_max=None) -> Split:
+    """Uniformly subsample the training pool to at most `train_max` rows and the test set to at most `test_max`
+    rows, seeded by the split seed (the CRUMB protocol: training pools capped, about 200 test queries per seed)."""
+    rng = np.random.default_rng([int(s.split_seed), 2606])
+    keep_tr = np.arange(s.n_train)
+    keep_te = np.arange(s.n_test)
+    if train_max not in (None, "None") and s.n_train > int(train_max):
+        keep_tr = np.sort(rng.choice(s.n_train, int(train_max), replace=False))
+    if test_max not in (None, "None") and s.n_test > int(test_max):
+        keep_te = np.sort(rng.choice(s.n_test, int(test_max), replace=False))
+    if len(keep_tr) == s.n_train and len(keep_te) == s.n_test:
+        return s
+    return Split(
+        name=s.name,
+        task=s.task,
+        X_train=s.X_train[keep_tr],
+        y_train=s.y_train[keep_tr],
+        X_test=s.X_test[keep_te],
+        y_test=s.y_test[keep_te],
+        train_idx=s.train_idx[keep_tr],
+        test_idx=s.test_idx[keep_te],
+        split_seed=s.split_seed,
+        classes=s.classes,
+        label_names=s.label_names,
+        meta={**s.meta, "train_max": train_max, "test_max": test_max},
+    )

@@ -22,6 +22,7 @@ import pandas as pd
 
 from . import aggregation as agg
 from . import coresets as cs
+from . import routing as rt
 from .backends import (
     Backend,
     ClfOutputs,
@@ -80,7 +81,8 @@ EXPERT_ROWS = ["+heuristic", "+hard"]
 
 def is_transductive(method: str) -> bool:
     """Methods (and their `+aggregator` rows) whose contexts depend on the test batch's features."""
-    return local_ratio(method) is not None or method.split("+")[0] in cs.ROUTED_METHODS
+    base = method.split("+")[0]
+    return local_ratio(method) is not None or base in cs.ROUTED_METHODS or base in rt.TRANSDUCTIVE
 
 
 def local_ratio(method: str) -> float | None:
@@ -147,10 +149,15 @@ def normalize_config(cfg: dict, experiment: str) -> dict:
     c.setdefault("log_dir", "results/logs")
     c.setdefault("quantile_levels", list(agg.DEFAULT_LEVELS))
     c.setdefault("val_fraction", 0.2)
+    c.setdefault("train_max", None)  # cap on training rows per split (uniform, seeded by the split seed)
+    c.setdefault("test_max", None)  # cap on test rows per split; the CRUMB protocol scores about 200 queries
     c["seeds"] = _seed_list(c.get("seeds"), [0])
     if experiment == "coreset":
-        c["selection_seeds"] = _seed_list(c.get("selection_seeds"), c["seeds"])
         c["split_seeds"] = _seed_list(c.get("split_seeds"), [0])
+        # joint_seeds: one seed per split drives both the split and the selection (the CRUMB protocol)
+        c.setdefault("joint_seeds", False)
+        c["selection_seeds"] = list(c["split_seeds"]) if c["joint_seeds"] else _seed_list(c.get("selection_seeds"), c["seeds"])
+        c.setdefault("rank_reference", None)  # set: `analyze` reports average ranks vs this method (paper style)
         c.setdefault("budget_fractions", [0.1])
         c.setdefault("budget_absolute", [])
         c.setdefault("coreset_methods", ["random"])
@@ -274,7 +281,7 @@ class Context:
     def split(self, name: str, split_seed: int) -> Split:
         key = (name, split_seed)
         if key not in self._splits:
-            s = load_split(self.specs[name], split_seed, self.cfg["test_size"])
+            s = load_split(self.specs[name], split_seed, self.cfg["test_size"], self.cfg.get("train_max"), self.cfg.get("test_max"))
             self._splits[key] = s
             self.split_hashes[f"{name}|{split_seed}"] = s.test_hash
         return self._splits[key]
@@ -618,7 +625,7 @@ def coreset_cells(cfg, ctx: Context) -> tuple[list[Cell], dict]:
         task = ctx.specs[name].get("task", "classification")
         grids[name] = {"n_train": n, "budgets": keys, "learning_curve": lc}
         for s in cfg["split_seeds"]:
-            for seed in cfg["selection_seeds"]:
+            for seed in [s] if cfg["joint_seeds"] else cfg["selection_seeds"]:
                 cells.append(Cell("coreset", name, s, seed, "full", n, "full"))
                 for key, b in keys.items():
                     for m in methods:
@@ -663,6 +670,45 @@ def _local_outputs(cfg, ctx: Context, split: Split, groups, tag: str, E: int, se
     if split.task == "classification":
         return ClfOutputs(merged, first.temperature, first.classes, first.meta)
     return RegOutputs(merged, first.dist, first.y_mean, first.y_std, first.meta)
+
+
+def _routed_prediction(ctx: Context, split: Split, routes, tag: str, E: int, seed: int, aggregator: str, levels):
+    """One E-estimator fit per routed context `(test_rows, train_idx)`, on the context rows only, predicting only
+    that route's test rows; each route is aggregated on its own and the predictions are put back in row order."""
+    n = split.n_test
+    task = split.task
+    X, y = split.X_train, split.y_train
+    seen = np.zeros(n, dtype=int)
+    P = mean = quant = lv = None
+    if task == "classification":
+        P = np.empty((n, split.n_classes))
+    else:
+        lv = np.asarray(levels, float)
+        mean, quant = np.empty(n), np.empty((n, len(lv)))
+    n_const = 0
+    for g, (rows, idx) in enumerate(routes):
+        seen[rows] += 1
+        if len(np.unique(y[idx])) == 1:
+            # a context with one class (one target value) cannot be fitted; the prediction any model fitted to it
+            # would converge to is that class (value), which is what is used
+            n_const += 1
+            if task == "classification":
+                P[rows] = np.eye(split.n_classes)[int(y[idx][0])]
+            else:
+                mean[rows], quant[rows] = float(y[idx][0]), float(y[idx][0])
+            continue
+        out = ctx.outputs(split, X[idx], y[idx], E, seed, f"{tag}:g{g}", X_eval=split.X_test[rows])
+        if task == "classification":
+            P[rows] = agg.aggregate_clf(aggregator, out.logits, out.temperature)
+        else:
+            pg = agg.aggregate_reg(aggregator, out.probs, out.dist, levels)
+            mean[rows], quant[rows] = pg.mean, pg.quantiles
+    if not (seen == 1).all():
+        raise RuntimeError(f"{tag}: every test row must be routed exactly once")
+    if n_const:
+        log.info("%s %s seed=%d: %d of %d contexts hold a single %s; predicted it directly", tag, split.name, seed,
+                 n_const, len(routes), "class" if task == "classification" else "target value")  # fmt: skip
+    return P if task == "classification" else agg.RegPrediction(mean, quant, lv)
 
 
 def _perest_outputs(cfg, ctx: Context, split: Split, X, y, subsets, tag: str, E: int, seed: int, X_eval=None):
@@ -788,6 +834,11 @@ def evaluate_coreset(cfg, ctx: Context, split: Split, method: str, budget: int, 
         r = local_ratio(method)
         groups = cs.local_mix_routing(X, y, split.X_test, budget, E, seed, task, r, n_groups=cfg["local_groups"])
         out = _local_outputs(cfg, ctx, split, groups, f"{LOCAL_PREFIX}{r:g}:{budget}", E, seed)
+    elif method in rt.ROUTES:
+        routes = rt.route(method, X, y, split.X_test, budget, seed, task, **kw)  # test features only
+        tag = f"{method}:{budget}" + (f":{json.dumps(kw, sort_keys=True)}" if kw else "")
+        P = _routed_prediction(ctx, split, routes, tag, E, seed, aggregator, levels)
+        return [(method, _score(split, P, levels), "method")]
     elif method in cs.ROUTED_METHODS:
         groups = cs.ROUTED_METHODS[method](X, y, split.X_test, budget, E, seed, task, n_groups=cfg["local_groups"])
         out = _local_outputs(cfg, ctx, split, groups, f"{method}:{budget}", E, seed)
