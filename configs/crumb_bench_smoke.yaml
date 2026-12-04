@@ -1,0 +1,31 @@
+# The CRUMB benchmark protocol (crumb_bench_tabarena.yaml) on tiny synthetic data with the sklearn backend: checks
+# the pipeline end to end in about a minute before a GPU run. Used by tests/test_routing.py.
+#   python -m tabpfn_lab.cli coreset --config configs/crumb_bench_smoke.yaml
+#   python -m tabpfn_lab.cli analyze --config configs/crumb_bench_smoke.yaml
+name: crumb_bench_smoke
+backend: {name: sklearn, n_trees: 10}
+datasets:
+  dev: []
+  confirm:
+    - {name: syn_clf_a, source: synthetic, task: classification, n: 900, n_features: 6, n_classes: 2, imbalance: 0.15, noise: 0.02, data_seed: 2}
+    - {name: syn_clf_b, source: synthetic, task: classification, n: 700, n_features: 8, imbalance: [0.8, 0.12, 0.08], noise: 0.02, data_seed: 3}
+    - {name: syn_reg, source: synthetic, task: regression, n: 700, n_features: 5, data_seed: 4}
+test_size: 0.2
+test_max: 40
+train_max: null
+split_seeds: 2
+joint_seeds: true
+n_estimators: 2
+aggregator: mean
+budget_fractions: [0.1]
+budget_absolute: []
+coreset_methods: [full, knn, crumb_paper, micp, random, experts_full_default, experts_full]
+coreset_kwargs:
+  crumb_paper: {n_groups: 4}
+learning_curve_points: 0
+baseline: experts_full
+rank_reference: experts_full
+combined_aggregators: []
+cache_dir: null
+log_dir: results/logs
+out_csv: results/tables/crumb_bench_smoke.csv

@@ -8,6 +8,35 @@
 - Everything is seeded; same config + seed must give bit-identical CSVs with the sklearn backend.
 - Results are long-format with the schema in `validate.py`; run `validate_results` on anything you produce.
 - New aggregator = one function + one line in `CLF_AGGREGATORS`/`REG_AGGREGATORS`. New coreset = one function + one line in `CORESET_METHODS`.
+- New routed method (contexts per group of test rows, one fit per group) = one function returning `[(test_rows,
+  train_idx)]` + one line in `routing.ROUTES`; add it to `routing.TRANSDUCTIVE` if it groups the test rows.
+
+## CRUMB benchmark (paper protocol)
+
+`routing.py` holds the CRUMB paper's methods as the paper describes them: `crumb_paper` (K = 20, RFF D = 64,
+B = 50), `crumb_early_exit`, `micp` (gamma = 1, hard routing, no fine-tuning), `knn` (one fit per test query) and
+the ablations `crumb_exact`, `crumb_centroid_nn`, `crumb_voronoi`, `crumb_cluster_uniform`, `crumb_global`. Uniform
+is `random`. Each context is fitted once with all estimators and predicts only its routed test rows; a one-class
+context is predicted directly. The older `crumb`/`crumb_perest` in `coresets.py` are our adaptation (K = 8, PCA,
+class-coverage swaps), not the paper's method.
+- Our two methods in the benchmark (`experiments.py`), both mixture of contexts on `experts_full`'s clusters
+  (about 2 N / n clusters, importance-weighted space; a row is blended over the n_estimators experts nearest its
+  nearest centre, one estimator per context): `experts_full_default` (gate temperature = median heuristic, contexts
+  from all training rows) and `experts_full` (temperature fitted on a held-out 20% of the training rows). With one
+  estimator there is no mixture and both are the nearest expert on all training rows. Rank reference: `experts_full`;
+  `analyze --reference <method>` ranks against another. Experts pass contexts as per-estimator row lists
+  (`SUBSAMPLE_SAMPLES`); tabpfn fits each estimator's preprocessing on its own rows, only global cleaning/encoding
+  (and the regression target scaling) see all training rows. The paper's methods fit on the context rows directly.
+- Config options for the protocol: `test_max` (about 200 test queries), `train_max` (training-pool cap),
+  `joint_seeds: true` (one seed drives split and selection), `rank_reference` (makes `analyze` print the paper's
+  average-rank table and write `.analysis.ranks_<budget>.csv` and `.analysis.per_dataset_<budget>.csv`),
+  `learning_curve_points: 0`, and the backend's `model_cache_size: 2` (tabpfn keeps the built model between fits).
+- `configs/crumb_bench_tabarena.yaml` (8 estimators, the tabpfn default) and `_e1.yaml` (1 estimator): 51 TabArena
+  datasets, ids and targets from the `tabarena` 0.1.0 package metadata. Check the data first with
+  `python -m tabpfn_lab.cli datasets --config configs/crumb_bench_tabarena.yaml`; pipeline check:
+  `configs/crumb_bench_smoke.yaml`.
+- Open choices, documented in `routing.py`: train-fitted standardisation, median heuristic on 1000 training rows,
+  Voronoi top-up, and the early-exit rule (the paper's "relative improvement" has no formula: `exit_mode`).
 
 ## Tests
 - `pytest` — fast, sklearn backend only (tabpfn tests skip without tabpfn+CUDA).

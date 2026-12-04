@@ -1,0 +1,97 @@
+# Recreation of the CRUMB paper's main benchmark (Heredge et al., arXiv 2606.11473, section 5.1 and Table 1) on
+# TabPFN 3.5: the 51 TabArena datasets (38 classification, 13 regression), each method with a context budget of
+# n = 0.1 N, ranked per (dataset, seed) by accuracy / RMSE, Wilcoxon vs CRUMB with Holm.
+#   python -m tabpfn_lab.cli coreset --config configs/crumb_bench_tabarena.yaml
+#   python -m tabpfn_lab.cli analyze --config configs/crumb_bench_tabarena.yaml
+# Methods (src/tabpfn_lab/routing.py): full = full context (upper bound), knn = per-query k-NN (one fit per test
+# query), crumb_paper = CRUMB (K = 20 test clusters, RFF D = 64, B = 50), micp = MICP routing (gamma = 1, no
+# fine-tuning), random = uniform subsampling. All ensemble members share each context, as with an unmodified model.
+# Ours (experiments.py): mixture of contexts, i.e. training rows clustered into about 2 N / n clusters in a
+# supervised-importance-weighted space, one n-row context each; a row is predicted by the n_estimators experts nearest
+# its nearest centre (one estimator per context), blended by a softmax gate over distances. experts_full_default: gate
+# temperature = median heuristic, contexts from all training rows. experts_full: temperature fitted on a held-out 20%
+# of the training rows (at most 2000); also writes +heuristic and +hard rows (same experts), not in the rank table.
+# The rank table compares every method with experts_full; `analyze --reference experts_full_default` for the other.
+# Protocol as in the paper: 80/20 split, about 200 test queries per seed (test_max), 10 seeds that drive both the
+# split and the selection (joint_seeds). train_max 100000 is inferred from the paper's N column (no dataset above
+# about 100k rows); the paper states that cap only for its large-dataset runs.
+# Single-estimator version of crumb_bench_tabarena.yaml (same datasets, seeds and splits; n_estimators 1).
+# With one estimator each row has one expert, so there is no mixture: experts_full and experts_full_default are
+# the same method (nearest training cluster, contexts from all training rows) and give identical rows.
+# Dataset ids and targets: curated_tabarena_dataset_metadata.csv from the tabarena 0.1.0 package. Check them on the
+# server first: python -m tabpfn_lab.cli datasets --config configs/crumb_bench_tabarena.yaml
+# These datasets are the paper's benchmark, not ours to tune on; houses is also one of our dev datasets.
+name: crumb_bench_tabarena_e1
+backend: {name: tabpfn, version: "3.5", device: cuda, fit_mode: fit_preprocessors, model_cache_size: 2}
+datasets:
+  dev: []
+  confirm:
+    - {name: APSFailure, source: openml, data_id: 46908, target: "AirPressureSystemFailure", task: classification}  # 76000 rows, 171 features
+    - {name: Amazon_employee_access, source: openml, data_id: 46905, target: "ResourceApproved", task: classification}  # 32769 rows, 10 features
+    - {name: Bank_Customer_Churn, source: openml, data_id: 46911, target: "churn", task: classification}  # 10000 rows, 11 features
+    - {name: Bioresponse, source: openml, data_id: 46912, target: "MoleculeElicitsResponse", task: classification}  # 3751 rows, 1777 features
+    - {name: Diabetes130US, source: openml, data_id: 46922, target: "EarlyReadmission", task: classification}  # 71518 rows, 48 features
+    - {name: E-CommereShippingData, source: openml, data_id: 46924, target: "ArrivedLate", task: classification}  # 10999 rows, 11 features
+    - {name: Fitness_Club, source: openml, data_id: 46927, target: "attended", task: classification}  # 1500 rows, 7 features
+    - {name: GiveMeSomeCredit, source: openml, data_id: 46929, target: "FinancialDistressNextTwoYears", task: classification}  # 150000 rows, 11 features
+    - {name: HR_Analytics_Job_Change_of_Data_Scientists, source: openml, data_id: 46935, target: "LookingForJobChange", task: classification}  # 19158 rows, 13 features
+    - {name: Is-this-a-good-customer, source: openml, data_id: 46938, target: "bad_client_target", task: classification}  # 1723 rows, 14 features
+    - {name: MIC, source: openml, data_id: 46980, target: "LET_IS", task: classification}  # 1699 rows, 112 features
+    - {name: Marketing_Campaign, source: openml, data_id: 46940, target: "Response", task: classification}  # 2240 rows, 26 features
+    - {name: NATICUSdroid, source: openml, data_id: 46969, target: "Malware", task: classification}  # 7491 rows, 87 features
+    - {name: SDSS17, source: openml, data_id: 46955, target: "ObjectType", task: classification}  # 78053 rows, 12 features
+    - {name: anneal, source: openml, data_id: 46906, target: "classes", task: classification}  # 898 rows, 39 features
+    - {name: bank-marketing, source: openml, data_id: 46910, target: "SubscribeTermDeposit", task: classification}  # 45211 rows, 14 features
+    - {name: blood-transfusion-service-center, source: openml, data_id: 46913, target: "DonatedBloodInMarch2007", task: classification}  # 748 rows, 5 features
+    - {name: churn, source: openml, data_id: 46915, target: "CustomerChurned", task: classification}  # 5000 rows, 20 features
+    - {name: coil2000_insurance_policies, source: openml, data_id: 46916, target: "MobileHomePolicy", task: classification}  # 9822 rows, 86 features
+    - {name: credit-g, source: openml, data_id: 46918, target: "good_or_bad_customer", task: classification}  # 1000 rows, 21 features
+    - {name: credit_card_clients_default, source: openml, data_id: 46919, target: "DefaultOnPaymentNextMonth", task: classification}  # 30000 rows, 24 features
+    - {name: customer_satisfaction_in_airline, source: openml, data_id: 46920, target: "satisfaction", task: classification}  # 129880 rows, 22 features
+    - {name: diabetes, source: openml, data_id: 46921, target: "TestedPositiveForDiabetes", task: classification}  # 768 rows, 9 features
+    - {name: hazelnut-spread-contaminant-detection, source: openml, data_id: 46930, target: "Contaminated", task: classification}  # 2400 rows, 31 features
+    - {name: heloc, source: openml, data_id: 46932, target: "RiskPerformance", task: classification}  # 10459 rows, 24 features
+    - {name: hiva_agnostic, source: openml, data_id: 46933, target: "CompoundActivity", task: classification}  # 3845 rows, 1618 features
+    - {name: in_vehicle_coupon_recommendation, source: openml, data_id: 46937, target: "AcceptCoupon", task: classification}  # 12684 rows, 25 features
+    - {name: jm1, source: openml, data_id: 46979, target: "defects", task: classification}  # 10885 rows, 22 features
+    - {name: kddcup09_appetency, source: openml, data_id: 46939, target: "appetency", task: classification}  # 50000 rows, 213 features
+    - {name: maternal_health_risk, source: openml, data_id: 46941, target: "RiskLevel", task: classification}  # 1014 rows, 7 features
+    - {name: online_shoppers_intention, source: openml, data_id: 46947, target: "Revenue", task: classification}  # 12330 rows, 18 features
+    - {name: polish_companies_bankruptcy, source: openml, data_id: 46950, target: "company_bankrupt", task: classification}  # 5910 rows, 65 features
+    - {name: qsar-biodeg, source: openml, data_id: 46952, target: "Biodegradable", task: classification}  # 1054 rows, 42 features
+    - {name: seismic-bumps, source: openml, data_id: 46956, target: "HighEnergySeismicBump", task: classification}  # 2584 rows, 16 features
+    - {name: splice, source: openml, data_id: 46958, target: "SiteType", task: classification}  # 3190 rows, 61 features
+    - {name: students_dropout_and_academic_success, source: openml, data_id: 46960, target: "AcademicOutcome", task: classification}  # 4424 rows, 37 features
+    - {name: taiwanese_bankruptcy_prediction, source: openml, data_id: 46962, target: "Bankrupt", task: classification}  # 6819 rows, 95 features
+    - {name: website_phishing, source: openml, data_id: 46963, target: "WebsiteType", task: classification}  # 1353 rows, 10 features
+    - {name: Another-Dataset-on-used-Fiat-500, source: openml, data_id: 46907, target: "price", task: regression}  # 1538 rows, 8 features
+    - {name: Food_Delivery_Time, source: openml, data_id: 46928, target: "Time_taken(min)", task: regression}  # 45451 rows, 10 features
+    - {name: QSAR-TID-11, source: openml, data_id: 46953, target: "MEDIAN_PXC50", task: regression}  # 5742 rows, 1025 features
+    - {name: QSAR_fish_toxicity, source: openml, data_id: 46954, target: "LC50", task: regression}  # 907 rows, 7 features
+    - {name: airfoil_self_noise, source: openml, data_id: 46904, target: "scaled-sound-pressure", task: regression}  # 1503 rows, 6 features
+    - {name: concrete_compressive_strength, source: openml, data_id: 46917, target: "ConcreteCompressiveStrength", task: regression}  # 1030 rows, 9 features
+    - {name: diamonds, source: openml, data_id: 46923, target: "price", task: regression}  # 53940 rows, 10 features
+    - {name: healthcare_insurance_expenses, source: openml, data_id: 46931, target: "charges", task: regression}  # 1338 rows, 7 features
+    - {name: houses, source: openml, data_id: 46934, target: "LnMedianHouseValue", task: regression}  # 20640 rows, 9 features
+    - {name: miami_housing, source: openml, data_id: 46942, target: "SALE_PRC", task: regression}  # 13776 rows, 16 features
+    - {name: physiochemical_protein, source: openml, data_id: 46949, target: "ResidualSize", task: regression}  # 45730 rows, 10 features
+    - {name: superconductivity, source: openml, data_id: 46961, target: "critical_temp", task: regression}  # 21263 rows, 82 features
+    - {name: wine_quality, source: openml, data_id: 46964, target: "median_wine_quality", task: regression}  # 6497 rows, 13 features
+test_size: 0.2
+test_max: 200
+train_max: 100000
+split_seeds: 10
+joint_seeds: true
+n_estimators: 1
+aggregator: mean
+budget_fractions: [0.1]
+budget_absolute: []
+coreset_methods: [full, knn, crumb_paper, micp, random, experts_full_default, experts_full]
+coreset_kwargs: {}
+learning_curve_points: 0
+baseline: experts_full
+rank_reference: experts_full
+combined_aggregators: []
+cache_dir: null
+log_dir: results/logs
+out_csv: results/tables/crumb_bench_tabarena_e1.csv

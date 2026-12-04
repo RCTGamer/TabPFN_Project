@@ -53,6 +53,12 @@ def parse_shard(s: str | None):
 # --------------------------------------------------------------------------- validation and merge
 
 
+def _random_learning_curve(meta: dict) -> bool:
+    """True when a coreset run includes the `random` learning curve (learning_curve_points > 0)."""
+    c = meta.get("config", {})
+    return meta.get("experiment") == "coreset" and "random" in c.get("coreset_methods", []) and int(c.get("learning_curve_points", 6) or 0) > 0
+
+
 def validate_csv(csv: Path) -> list[str]:
     df = read_results(csv)
     mp = meta_path(csv)
@@ -71,7 +77,7 @@ def validate_csv(csv: Path) -> list[str]:
         expected_budgets=exp.get("budgets"),
         failures=failures,
         required_baselines=exp.get("required_baselines"),
-        min_random_budgets=6 if meta.get("experiment") == "coreset" and "random" in meta.get("config", {}).get("coreset_methods", []) else None,
+        min_random_budgets=6 if _random_learning_curve(meta) else None,
     )
     if meta.get("experiment") == "scaling":
         tp = timing_path(csv)
@@ -252,7 +258,29 @@ def analyze_coreset_dev(df: pd.DataFrame, baseline: str, timing: pd.DataFrame | 
     return out
 
 
-def analyze(csv: Path, out_dir: Path | None = None) -> dict[str, pd.DataFrame]:
+def analyze_ranks(df: pd.DataFrame, meta: dict, timing_csv: Path | None = None, reference: str | None = None) -> dict[str, pd.DataFrame]:
+    """Paper-style tables (CRUMB, Table 1): average rank per (dataset, seed) vs the config's `rank_reference`,
+    one table per budget, plus mean metric per dataset."""
+    from .ranking import per_dataset_table, rank_table
+
+    cfg = meta.get("config", {})
+    ref = reference or cfg["rank_reference"]
+    timing = read_timing(timing_csv) if timing_csv is not None and Path(timing_csv).exists() else None
+    order = ["full", *[m for m in cfg.get("coreset_methods", []) if m != "full"]]
+    methods = [m for m in order if m in set(df["method"])]
+    res = {}
+    for key in sorted(k for k in df["budget_key"].dropna().unique() if k not in ("full", "lc")):
+        table, info = rank_table(df, ref, methods, key, timing)
+        print(f"== average rank, budget {key}: {info['groups']} (dataset, seed) groups on {info['datasets']} datasets"
+              f" ({info['dropped_groups']} incomplete groups dropped); lower is better; Wilcoxon on rank differences vs"
+              f" {ref}, Holm over the comparisons; p_dataset uses dataset-mean ranks ==")
+        print(table.to_string(index=False, float_format=lambda v: f"{v:.4g}"))
+        res[f"ranks_{key}"] = table
+        res[f"per_dataset_{key}"] = per_dataset_table(df, methods, key)
+    return res
+
+
+def analyze(csv: Path, out_dir: Path | None = None, reference: str | None = None) -> dict[str, pd.DataFrame]:
     csv = Path(csv)
     df = read_results(csv)
     mp = meta_path(csv)
@@ -270,6 +298,8 @@ def analyze(csv: Path, out_dir: Path | None = None) -> dict[str, pd.DataFrame]:
             if len(t):
                 print(f"\n== {title}: improvement > 0 is better, Holm-adjusted p ==")
                 print(t[t["metric"].isin(["log_loss", "rmse"])].to_string(index=False))
+    elif (df["experiment"] == "coreset").any() and (reference or meta.get("config", {}).get("rank_reference")):
+        res = analyze_ranks(df, meta, timing_path(csv), reference)
     elif (df["experiment"] == "coreset").any() and not (df["split"] == "confirm").any():
         baseline = meta.get("config", {}).get("baseline", "random")
         tp = timing_path(csv)
@@ -383,6 +413,7 @@ def main(argv=None) -> int:
     p.add_argument("--config")
     p.add_argument("--csv")
     p.add_argument("--experiment", choices=["aggregation", "coreset", "scaling"], default=None)
+    p.add_argument("--reference", help="coreset runs: print average ranks vs this method (overrides rank_reference)")
     p = sub.add_parser("merge")
     p.add_argument("--name", help="config name; merges results/tables/<name>.shard*.csv")
     p.add_argument("--config")
@@ -418,7 +449,7 @@ def main(argv=None) -> int:
         return 1 if (table["problem"] != "").any() else 0
     if args.cmd == "analyze":
         csv = _csv_from_args(args)
-        analyze(csv)
+        analyze(csv, reference=args.reference)
         return 0
     if args.cmd == "merge":
         csv = _csv_from_args(args)
