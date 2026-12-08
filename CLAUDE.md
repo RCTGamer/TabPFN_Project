@@ -213,6 +213,27 @@ groups / over the 51 dataset-mean ranks. Seconds = mean `total_seconds` per cell
   dominated by large-target datasets; use ranks.
 - Wall time not recorded exactly (E=8 run: about 18 h when 41% of its cells were done, as reported).
 
+Both runs ranked together (`cli combine --labels E8 E1`: 14 methods per group, ranks 1 to 14, p vs
+`experts_full@E8`, Holm over 13 comparisons; `scripts/plot_rank_time.py` draws it):
+
+| method | rank E=8 | rank E=1 | seconds E=8 / E=1 | p vs ours@E8, E=8 row (groups / datasets) |
+|---|---|---|---|---|
+| full | 4.16 | 4.60 | 12.8 / 1.8 | better, significant (E=1 row too) |
+| knn | 5.70 | 6.01 | 190.8 / 40.2 | better, significant (E=1 row too) |
+| crumb_paper | 7.53 | 7.83 | 25.9 / 7.0 | 0.88 / 1 |
+| experts_full_default | 7.59 | 7.70 | 21.8 / 7.0 | 0.88 / 1 |
+| experts_full | 7.80 | 7.70 | 22.1 / 7.2 | reference |
+| micp | 8.67 | 8.74 | 10.4 / 2.9 | 0.0016 / 0.055 (worse) |
+| random | 10.40 | 10.58 | 2.1 / 1.1 | worse, significant (E=1 row too) |
+
+- Full context with 1 estimator (4.60 in 1.8 s) beats every 0.1 N method at either estimator count and is faster
+  than all but random: with `random`, only full@E1, full@E8 and random@E1 are on the rank / time front.
+- 8 estimators instead of 1 gains 0.07 to 0.44 ranks (most for full: 0.44, knn 0.30, crumb 0.30, ours default
+  0.11) for 3 to 7x the time; fitted-temperature ours is better with 1 estimator (7.70) than with 8 (7.80).
+- crumb@E8, ours (all four) and crumb@E1 sit within 0.3 ranks of each other with no significant difference; ours
+  with 1 estimator (7.0 to 7.2 s) matches CRUMB with 8 (25.9 s) at about a quarter of the time.
+- With 13 comparisons, ours@E8 vs micp@E8 is significant over groups (0.0016) but not over datasets (0.055).
+
 ### Harness checks and known issues
 
 - On the GPU server the real-model tests pass on an RTX A6000.

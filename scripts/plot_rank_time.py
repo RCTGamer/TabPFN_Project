@@ -54,6 +54,11 @@ PLACE = {
     "merged": (-9, 0, "right"),
 }
 
+# a combined table puts two dots per method on one panel: its first run's labels make room for the second run's dots,
+# whose rank-only labels sit left of them (the line to the first run's dot usually runs to the right)
+PLACE_COMBINED = {"knn": (-9, 9, "right"), "experts_full": (9, -10, "left"), "experts_full_default": (-9, 9, "right")}
+PLACE_OTHER_RUN = {"crumb_paper": (-9, -9, "right")}
+
 
 def _split(method: str) -> tuple[str, str]:
     base, _, label = method.partition("@")
@@ -103,9 +108,11 @@ def _draw(ax, pts: list[dict], runs: list[str]) -> None:
         ax.scatter(p["time"], p["rank"], s=70, zorder=3, linewidth=2 if first else 2.2,
                    color=p["color"] if first else SURFACE, edgecolor=SURFACE if first else p["color"])  # fmt: skip
         dx, dy, ha = PLACE.get(p["base"], (9, 0, "left"))
+        if len(runs) > 1:
+            dx, dy, ha = PLACE_COMBINED.get(p["base"], (dx, dy, ha)) if first else PLACE_OTHER_RUN.get(p["base"], (-9, 0, "right"))
+            if p["base"] == "merged":
+                dx, dy, ha = PLACE["merged"]
         text = f"{p['label']}  {p['rank']:.2f}" if first or p["base"] == "merged" else f"{p['rank']:.2f}"
-        if not first:
-            dx, dy, ha = (9, 0, "left") if p["base"] != "merged" else (dx, dy, ha)
         ax.annotate(text, (p["time"], p["rank"]), xytext=(dx, dy), textcoords="offset points", ha=ha, va="center",
                     color=INK if first or p["base"] == "merged" else INK2, fontsize=9)  # fmt: skip
 
@@ -133,7 +140,7 @@ def plot(tables: list[pd.DataFrame], titles: list[str], out: Path, subtitle: str
     ticks = [t for t in (0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000) if lo / 2.2 <= t <= hi * 2.2]
     axes[0].set_xticks(ticks, [f"{t:g}" for t in ticks])
     axes[0].set_ylim(max(bottoms) + 0.25, min(tops) - 0.25)  # inverted: better ranks at the top
-    axes[0].annotate("better", xy=(0.04, 0.96), xytext=(0.15, 0.84), xycoords="axes fraction", color=INK2, fontsize=9,
+    axes[0].annotate("better", xy=(0.02, 0.98), xytext=(0.08, 0.9), xycoords="axes fraction", color=INK2, fontsize=9,
                      ha="center", va="center", arrowprops={"arrowstyle": "->", "color": INK2, "lw": 1})  # fmt: skip
     keys = [Line2D([], [], marker="o", ls="", markersize=8, markerfacecolor=c, markeredgecolor=SURFACE, label=n)
             for c, n in ((OURS, "Ours (mixture of contexts)"), (CRUMB, "CRUMB"), (OTHER, "Other"))]  # fmt: skip
