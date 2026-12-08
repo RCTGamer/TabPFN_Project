@@ -19,6 +19,7 @@ dependencies = [
 tabpfn = ["tabpfn==9.0.0", "torch"]
 dev = ["pytest>=7"]
 openml = ["openml>=0.15"]  # datasets whose ARFF file OpenML no longer serves (TabArena)
+plot = ["matplotlib>=3.7"]  # scripts/plot_rank_time.py
 
 [tool.setuptools.packages.find]
 where = ["src"]
