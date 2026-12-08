@@ -207,7 +207,7 @@ groups / over the 51 dataset-mean ranks. Seconds = mean `total_seconds` per cell
   0.1 N context method pays off.
 - Mean RMSE (E=8: full 5,713, knn 6,054, crumb 6,095, ours 6,575 / 6,664 default, micp 7,386, random 7,608) is
   dominated by large-target datasets; use ranks.
-- Wall time on the A6000: the E=8 run took about 2 days.
+- Wall time not recorded exactly (E=8 run: about 18 h when 41% of its cells were done, as reported).
 
 ### Harness checks and known issues
 
