@@ -47,7 +47,7 @@ class-coverage swaps), not the paper's method.
 ## Results log
 
 Facts from finished runs, not instructions. Append each new run: config, runs per dataset, main table, findings.
-All runs so far: TabPFN 3.5 on one RTX A6000, **dev datasets only** (exploratory; the methods were designed after
+Runs A-D and 1-3: TabPFN 3.5 on one RTX A6000, **dev datasets only** (exploratory; the methods were designed after
 looking at these datasets, so nothing here is a confirmed claim). 8 estimators, 1024 rows per context, baseline
 `perest_random`. Lower is better: log loss for classification, RMSE for regression; values are means over runs.
 Not recorded yet: the aggregation runs and `perest_shared`. Runs A-D below are from before runs 1-3; A is not an
@@ -177,6 +177,37 @@ context only added time. Numbers not logged here (rerun the script to print the 
 - Cost: `total_seconds` of `experts_full` vs `full`: electricity 107 vs 24, jungle_chess 110 vs 17, jannis 220 vs 61,
   higgs 251 vs 70, house_16H 115 vs 29, fried 217 vs 57. At these sizes full context is better and 3.5 to 6x cheaper.
   Each context is currently processed in about 8 fits (once per neighbouring centre).
+
+### 4. `crumb_bench_tabarena.yaml` and `_e1.yaml` (2026-12-06 to 12-08, 10 seeds per dataset): CRUMB paper protocol
+
+First run outside the dev datasets: all 51 TabArena datasets (38 classification, 13 regression; houses is also a dev
+dataset), the CRUMB paper's protocol (80/20 split, about 200 test queries per seed, n = 0.1 N per context, one
+seed for split and selection, training pool capped at 100k). Ranked per (dataset, seed) by accuracy / RMSE, lower
+rank is better; p = Holm-adjusted Wilcoxon on rank differences vs `experts_full`, over the 510 (dataset, seed)
+groups / over the 51 dataset-mean ranks. Seconds = mean `total_seconds` per cell. No incomplete groups in either run.
+
+| method | rank E=8 | p vs ours E=8 (groups / datasets) | acc % E=8 | seconds E=8 | rank E=1 | seconds E=1 |
+|---|---|---|---|---|---|---|
+| full | 2.39 | better, significant | 88.94 | 12.8 | 2.47 | 1.8 |
+| knn | 3.19 | better, significant | 88.41 | 190.8 | 3.20 | 40.2 |
+| experts_full_default | 4.04 | 0.43 / 0.35 | 88.13 | 21.8 | 4.08 | (same as experts_full) |
+| crumb_paper | 4.06 | 0.44 / 0.85 | 87.73 | 25.9 | 4.12 | 7.0 |
+| experts_full | 4.14 | reference | 87.97 | 22.1 | 4.08 | 7.2 |
+| micp | 4.65 | 9.6e-5 / 0.013 (worse) | 87.46 | 10.4 | 4.57 | 2.9 |
+| random | 5.53 | worse, significant | 86.19 | 2.1 | 5.49 | 1.1 |
+
+- The paper's TabArena order is reproduced on TabPFN 3.5: full > knn > crumb > micp > uniform.
+- Ours ties CRUMB (not significant with 8 or 1 estimators; E=1 p = 1 / 1) and beats MICP and random significantly
+  with 8 estimators; with 1 estimator the gain over MICP is significant over groups (3.3e-4), not over datasets
+  (0.055).
+- The fitted gate temperature did not help: `experts_full_default` ranked slightly ahead of `experts_full` (the
+  fitted gate holds out 20% of the training rows). With 1 estimator both are the nearest expert, as designed.
+- knn beats every budgeted method at about 9x their time (about 195 fits per cell at E=8).
+- Full context is best and cheaper than ours or CRUMB (12.8 s vs 22 to 26 s per cell at E=8): at TabArena sizes no
+  0.1 N context method pays off.
+- Mean RMSE (E=8: full 5,713, knn 6,054, crumb 6,095, ours 6,575 / 6,664 default, micp 7,386, random 7,608) is
+  dominated by large-target datasets; use ranks.
+- Wall time on the A6000: the E=8 run took about 2 days.
 
 ### Harness checks and known issues
 
