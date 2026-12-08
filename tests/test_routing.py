@@ -1,6 +1,7 @@
 """The CRUMB paper's context-selection methods (routing.py), the benchmark protocol options and the rank analysis."""
 
 import dataclasses
+import json
 
 import numpy as np
 import pandas as pd
@@ -266,3 +267,25 @@ def test_default_temperature_experts_use_all_rows_and_the_heuristic(tmp_path, mo
     if E == 1:  # one expert per row: the same prediction as experts_full
         tuned = experiments.evaluate_coreset(cfg, ctx, split, "experts_full", 60, 0)
         assert tuned[0][1] == res[0][1]
+
+
+def test_combine_ranks_two_runs_together(tmp_path):
+    """`cli combine` ranks the methods of a 2- and a 1-estimator run of the same splits in one table."""
+    csvs = [run_coreset(_smoke_cfg(tmp_path / f"e{E}", n_estimators=E)) for E in (2, 1)]
+    res = cli.combine(csvs, ["E2", "E1"], tmp_path / "both")
+    t = res["ranks_f0.1"]
+    assert len(t) == 14 and {m.partition("@")[2] for m in t["method"]} == {"E2", "E1"}
+    assert abs(t["avg_rank"].sum() - 105) < 1e-9  # ranks 1..14 per group
+    assert t.loc[t["method"] == "experts_full@E2", "vs_reference"].item() == "reference"  # first run's rank_reference
+    assert t["mean_total_s"].notna().all()  # timing joined for every method, full included
+    assert (tmp_path / "both.analysis.ranks_f0.1.csv").exists()
+    # with one estimator both temperatures give the same prediction, so they tie
+    e1 = t.set_index("method")["avg_rank"]
+    assert e1["experts_full@E1"] == e1["experts_full_default@E1"]
+    # runs on different splits are refused
+    meta = cli.meta_path(csvs[1])
+    m = json.loads(meta.read_text())
+    m["split_hashes"] = {k: "other" for k in m["split_hashes"]}
+    meta.write_text(json.dumps(m))
+    with pytest.raises(ValueError, match="differs"):
+        cli.combine(csvs, ["E2", "E1"], tmp_path / "bad")

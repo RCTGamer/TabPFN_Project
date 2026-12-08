@@ -35,6 +35,10 @@ class-coverage swaps), not the paper's method.
   datasets, ids and targets from the `tabarena` 0.1.0 package metadata. Check the data first with
   `python -m tabpfn_lab.cli datasets --config configs/crumb_bench_tabarena.yaml`; pipeline check:
   `configs/crumb_bench_smoke.yaml`.
+- Both estimator counts in one ranking: `python -m tabpfn_lab.cli combine --csv results/tables/crumb_bench_tabarena.csv
+  results/tables/crumb_bench_tabarena_e1.csv --labels E8 E1` (methods become `<method>@<label>`, 14 ranked per
+  group; refuses runs whose test splits differ; writes `<first csv>_combined.analysis.ranks_<budget>.csv`).
+  Rank vs time chart: `scripts/plot_rank_time.py` (extra `plot`) on one combined ranks table or one table per run.
 - Open choices, documented in `routing.py`: train-fitted standardisation, median heuristic on 1000 training rows,
   Voronoi top-up, and the early-exit rule (the paper's "relative improvement" has no formula: `exit_mode`).
 

@@ -280,6 +280,54 @@ def analyze_ranks(df: pd.DataFrame, meta: dict, timing_csv: Path | None = None, 
     return res
 
 
+def combine(csvs: list[Path], labels: list[str], out: Path | None = None, reference: str | None = None) -> dict[str, pd.DataFrame]:
+    """Rank the methods of several runs of one benchmark together (e.g. 8 and 1 estimators): each method becomes
+    `<method>@<label>` and every (dataset, seed) group ranks all of them at once. The runs must share their splits
+    (checked on the test-split hashes in their meta files). Writes `<out>.analysis.ranks_<budget>.csv` and
+    `.analysis.per_dataset_<budget>.csv`; the default reference is the first run's `rank_reference`."""
+    from .ranking import per_dataset_table, rank_table
+
+    csvs = [Path(c) for c in csvs]
+    if len(csvs) != len(labels) or len(set(labels)) != len(labels):
+        raise ValueError("give one distinct label per results CSV")
+    frames, timings, order, hashes = [], [], [], {}
+    for csv, label in zip(csvs, labels):
+        df = read_results(csv)
+        mp = meta_path(csv)
+        meta = json.loads(mp.read_text()) if mp.exists() else {}
+        cfg = meta.get("config", {})
+        for k, h in meta.get("split_hashes", {}).items():
+            if hashes.setdefault(k, h) != h:
+                raise ValueError(f"{csv.name}: test split {k} differs from the other runs; their ranks cannot be combined")
+        reference = reference or (f"{cfg['rank_reference']}@{label}" if cfg.get("rank_reference") else None)
+        present = set(df["method"])
+        order += [f"{m}@{label}" for m in dict.fromkeys(["full", *cfg.get("coreset_methods", sorted(present))]) if m in present]
+        frames.append(df.assign(method=df["method"] + f"@{label}"))
+        tp = timing_path(csv)
+        if tp.exists():
+            t = read_timing(tp)
+            timings.append(t.assign(method=t["method"] + f"@{label}"))
+    if reference is None:
+        raise ValueError("no rank_reference in the meta files: pass --reference <method>@<label>")
+    df = pd.concat(frames, ignore_index=True)
+    timing = pd.concat(timings, ignore_index=True) if len(timings) == len(csvs) else None
+    out = Path(out) if out else csvs[0].with_name(csvs[0].stem + "_combined")
+    res = {}
+    for key in sorted(k for k in df["budget_key"].dropna().unique() if k not in ("full", "lc")):
+        table, info = rank_table(df, reference, order, key, timing)
+        print(f"== combined average rank ({', '.join(labels)}), budget {key}: {info['groups']} (dataset, seed) groups on"
+              f" {info['datasets']} datasets ({info['dropped_groups']} incomplete groups dropped); lower is better;"
+              f" Wilcoxon on rank differences vs {reference}, Holm over the comparisons ==")
+        print(table.to_string(index=False, float_format=lambda v: f"{v:.4g}"))
+        res[f"ranks_{key}"] = table
+        res[f"per_dataset_{key}"] = per_dataset_table(df, order, key)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    for k, t in res.items():
+        t.to_csv(f"{out}.analysis.{k}.csv", index=False)
+    print(f"wrote {out}.analysis.*.csv")
+    return res
+
+
 def analyze(csv: Path, out_dir: Path | None = None, reference: str | None = None) -> dict[str, pd.DataFrame]:
     csv = Path(csv)
     df = read_results(csv)
@@ -414,6 +462,11 @@ def main(argv=None) -> int:
     p.add_argument("--csv")
     p.add_argument("--experiment", choices=["aggregation", "coreset", "scaling"], default=None)
     p.add_argument("--reference", help="coreset runs: print average ranks vs this method (overrides rank_reference)")
+    p = sub.add_parser("combine", help="rank the methods of several runs together (e.g. 8 and 1 estimators)")
+    p.add_argument("--csv", nargs="+", required=True)
+    p.add_argument("--labels", nargs="+", required=True, help="one per CSV; methods become <method>@<label>")
+    p.add_argument("--reference", help="<method>@<label> (default: the first run's rank_reference)")
+    p.add_argument("--out", help="output prefix (default: <first csv>_combined)")
     p = sub.add_parser("merge")
     p.add_argument("--name", help="config name; merges results/tables/<name>.shard*.csv")
     p.add_argument("--config")
@@ -450,6 +503,9 @@ def main(argv=None) -> int:
     if args.cmd == "analyze":
         csv = _csv_from_args(args)
         analyze(csv, reference=args.reference)
+        return 0
+    if args.cmd == "combine":
+        combine(args.csv, args.labels, args.out, args.reference)
         return 0
     if args.cmd == "merge":
         csv = _csv_from_args(args)

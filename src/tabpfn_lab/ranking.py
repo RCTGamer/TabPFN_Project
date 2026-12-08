@@ -19,11 +19,16 @@ PRIMARY = {"classification": ("accuracy", True), "regression": ("rmse", False)} 
 GROUP = ["dataset", "split_seed", "seed"]
 
 
+def _is_full(method: pd.Series) -> pd.Series:
+    """Full-context rows have no budget; `full@<label>` is full context in a combined table (`cli combine`)."""
+    return method.str.partition("@")[0] == "full"
+
+
 def _primary_rows(df: pd.DataFrame, budget_key: str) -> pd.DataFrame:
     parts = []
     for task, (metric, _) in PRIMARY.items():
         sub = df[(df["task"] == task) & (df["metric"] == metric)]
-        parts.append(sub[(sub["budget_key"] == budget_key) | (sub["method"] == "full")])
+        parts.append(sub[(sub["budget_key"] == budget_key) | _is_full(sub["method"])])
     out = pd.concat(parts) if parts else df.iloc[:0]
     return out.drop_duplicates(GROUP + ["method"], keep="last")
 
@@ -80,7 +85,7 @@ def rank_table(df: pd.DataFrame, reference: str, methods: list[str] | None = Non
     t["vs_reference"] = np.where(~others, "reference", np.where(t["avg_rank"] < t.loc[~others, "avg_rank"].iloc[0], "better", "worse"))
     if timing is not None and len(timing):
         tm = timing.merge(keys, on=GROUP)
-        tm = tm[(tm["budget_key"] == budget_key) | (tm["method"] == "full")]
+        tm = tm[(tm["budget_key"] == budget_key) | _is_full(tm["method"])]
         cost = tm.groupby("method")[["n_fits", "selection_seconds", "total_seconds", "peak_gpu_mb"]].mean().reset_index()
         cost = cost.rename(columns={"n_fits": "mean_fits", "selection_seconds": "mean_selection_s", "total_seconds": "mean_total_s"})
         t = t.merge(cost, on="method", how="left")
