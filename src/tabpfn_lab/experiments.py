@@ -74,6 +74,11 @@ EXPERT_VARIANTS = {
     "experts_weighted": {"weighted": True, "coverage": 1.0},
     "experts_overlap": {"weighted": False, "coverage": 2.0},
     "experts_full": {"weighted": True, "coverage": 2.0},
+    # experts_full with more, smaller clusters (about 4 N / n and 8 N / n), and with 8 clusters, where every row is
+    # predicted by all 8 contexts in one fit (the 8-estimator benchmark's cheapest mixture)
+    "experts_c4": {"weighted": True, "coverage": 4.0},
+    "experts_c8": {"weighted": True, "coverage": 8.0},
+    "experts_k8": {"weighted": True, "n_clusters": 8},
 }
 # extra rows per variant: `+heuristic` is the untuned gate, `+hard` gives all the weight to the nearest expert
 EXPERT_ROWS = ["+heuristic", "+hard"]
@@ -768,6 +773,50 @@ def _output_rows(out, rows, task):
     return RegOutputs(out.probs[:, rows], out.dist, out.y_mean, out.y_std, out.meta)
 
 
+def _context_seed(seed: int, j: int) -> int:
+    """Seed of context j's one-estimator fit: contexts get different preprocessing draws, as the members of one
+    E-estimator fit do. Below 10^6, so backends that derive per-estimator seeds (seed * 1000 + k) stay in range."""
+    return int(np.random.SeedSequence([int(seed), 707, int(j)]).generate_state(1)[0] % 1_000_000)
+
+
+def _expert_outputs(ctx: Context, split: Split, plan, home, tag: str, E: int, seed: int, X_eval=None, train=None):
+    """(outputs, n_fits): every evaluation row's E experts, slot k = `plan.neighbours[home][:, k]` (the gate's order,
+    the home centre first). Each context is fitted once, with one estimator, and predicts every row it is an expert
+    for; when every row has all K experts (K = E) the K contexts go into one E-estimator fit. Fits pass all training
+    rows with `SUBSAMPLE_SAMPLES`, so each estimator sees its own context only.
+
+    With one estimator this is the same fit, seed and rows as one fit per centre; with more it replaces one
+    E-estimator fit per centre, in which a context was fitted once per centre it neighbours (about E times)."""
+    X, y = (split.X_train, split.y_train) if train is None else train
+    X_eval = split.X_test if X_eval is None else X_eval
+    nb = plan.neighbours[home]  # (n_eval, E) context per slot
+    n, clf = len(X_eval), split.task == "classification"
+    K = len(plan.contexts)
+    if K == E:
+        o = ctx.outputs(split, X, y, E, seed, f"{tag}:all", overrides={"SUBSAMPLE_SAMPLES": [np.sort(c) for c in plan.contexts]}, X_eval=X_eval)
+        pick = (nb.T, np.arange(n)[None, :])  # estimator k was fitted on context k
+        if clf:
+            return ClfOutputs(o.logits[pick], o.temperature, o.classes, o.meta), 1
+        return RegOutputs(o.probs[pick], o.dist, o.y_mean, o.y_std, o.meta), 1
+    first = merged = None
+    used = np.unique(nb)
+    for j in used:
+        rows, slot = np.nonzero(nb == j)  # a context is at most one of a row's experts
+        o = ctx.outputs(split, X, y, 1, seed if E == 1 else _context_seed(seed, j), f"{tag}:c{j}",
+                        overrides={"SUBSAMPLE_SAMPLES": [np.sort(plan.contexts[j])]}, X_eval=X_eval[rows])  # fmt: skip
+        if first is None:
+            first = o
+            merged = np.empty((E, n, o.logits.shape[2] if clf else o.dist.n_bins))
+        if clf:
+            merged[slot, rows] = o.logits[0]
+        else:
+            same = np.array_equal(o.dist.borders, first.dist.borders)
+            merged[slot, rows] = (o.probs if same else translate_probs(o.probs, o.dist.borders, first.dist.borders))[0]
+    if clf:
+        return ClfOutputs(merged, first.temperature, first.classes, first.meta), len(used)
+    return RegOutputs(merged, first.dist, first.y_mean, first.y_std, first.meta), len(used)
+
+
 def _expert_results(cfg, ctx: Context, split: Split, method: str, budget: int, seed: int, kw: dict):
     """`EXPERT_VARIANTS`: local experts on the training rows outside a held-out slice, gate fitted on that slice.
     Each model fit predicts the test rows and the held-out rows routed to its centre in one call."""
@@ -783,9 +832,8 @@ def _expert_results(cfg, ctx: Context, split: Split, method: str, budget: int, s
     n_test = split.n_test
     X_all = np.concatenate([split.X_test, X[val]])  # features only; the labels of the test rows are never used
     home, d = cs.expert_route(plan, X_all)
-    groups = [(np.flatnonzero(home == g), [plan.contexts[j] for j in plan.neighbours[g]]) for g in np.unique(home)]
     tag = f"{method}:{budget}:K{len(plan.centres)}:{json.dumps(kw, sort_keys=True)}"
-    out_all = _local_outputs(cfg, ctx, split, groups, tag, E, seed, X_eval=X_all, train=(Xp, yp))
+    out_all, n_fits = _expert_outputs(ctx, split, plan, home, tag, E, seed, X_eval=X_all, train=(Xp, yp))
     out = _output_rows(out_all, slice(0, n_test), task)
     d_test, d_val = d[:, :n_test], d[:, n_test:]
     score, y_val = _gate_scores(_output_rows(out_all, slice(n_test, None), task), y[val], task)
@@ -794,7 +842,7 @@ def _expert_results(cfg, ctx: Context, split: Split, method: str, budget: int, s
     hard_val[d_val.argmin(axis=0), np.arange(d_val.shape[1])] = 1.0
     log.info(
         "expert fit %s %s seed=%d clusters=%d fits=%d n_val=%d nearest_is_best=%.3f tau_mult=%.3g val_loss heuristic=%.5f tuned=%.5f hard=%.5f",
-        method, split.name, seed, len(plan.centres), len(groups), len(val), fit["nearest_is_best"], fit["tau"] / plan.tau0,
+        method, split.name, seed, len(plan.centres), n_fits, len(val), fit["nearest_is_best"], fit["tau"] / plan.tau0,
         fit["loss_heuristic"], fit["loss"], cs._gate_objective(hard_val, np.maximum(score, -50.0) if y_val is None else score, y_val)[0],
     )  # fmt: skip
     hard = np.zeros_like(d_test)
@@ -819,10 +867,9 @@ def _all_rows_expert_results(cfg, ctx: Context, split: Split, method: str, varia
     levels = cfg["quantile_levels"]
     plan = cs.expert_plan(X, y, budget, E, seed, task, max_clusters=max_clusters, **EXPERT_VARIANTS[variant])
     home, d = cs.expert_route(plan, split.X_test)
-    groups = [(np.flatnonzero(home == g), [plan.contexts[j] for j in plan.neighbours[g]]) for g in np.unique(home)]
     tag = f"{variant}:all_rows:{budget}:K{len(plan.centres)}"
-    out = _local_outputs(cfg, ctx, split, groups, tag, E, seed)
-    log.info("expert fit %s %s seed=%d clusters=%d fits=%d (default temperature, all training rows)", method, split.name, seed, len(plan.centres), len(groups))
+    out, n_fits = _expert_outputs(ctx, split, plan, home, tag, E, seed)
+    log.info("expert fit %s %s seed=%d clusters=%d fits=%d (default temperature, all training rows)", method, split.name, seed, len(plan.centres), n_fits)
     w = cs.gate_weights(d, plan.tau0)
     if task == "classification":
         P = agg.agg_sample_weighted(out.logits, out.temperature, w=w)

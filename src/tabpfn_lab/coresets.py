@@ -633,7 +633,7 @@ class ExpertPlan:
     scale: np.ndarray | None  # per-feature scale applied before clustering (None: unweighted)
 
 
-def expert_plan(X, y, budget, n_estimators, seed, task, weighted=False, coverage=1.0, max_clusters=128) -> ExpertPlan:
+def expert_plan(X, y, budget, n_estimators, seed, task, weighted=False, coverage=1.0, max_clusters=128, n_clusters=None) -> ExpertPlan:
     """Cluster the rows it is given (callers pass training rows) into about coverage * n / budget clusters, at least
     `n_estimators` and at most `max_clusters`, and build one `budget`-row context per cluster: `budget` random rows
     of the cluster, or all of them topped up with the nearest rows of other clusters (as in `cluster_experts`).
@@ -641,7 +641,8 @@ def expert_plan(X, y, budget, n_estimators, seed, task, weighted=False, coverage
     `coverage` 1 gives clusters of about `budget` rows. With 2 they hold about half that, so every context reaches
     into the neighbouring clusters and a row near a cluster border has its neighbours in one context.
     `weighted`: cluster in the space scaled by `supervised_feature_scale` (uses y), so features that say nothing
-    about the target stop deciding what is near."""
+    about the target stop deciding what is near. `n_clusters`: that many clusters (at least `n_estimators`) in place
+    of the coverage rule; with n_clusters = n_estimators every row is predicted by every context."""
     _check_budget(budget)
     from sklearn.cluster import KMeans
 
@@ -653,7 +654,7 @@ def expert_plan(X, y, budget, n_estimators, seed, task, weighted=False, coverage
         scale = supervised_feature_scale(F, y, task, seed) if weighted else None
         if scale is not None:
             F = F * scale
-        K = max(int(n_estimators), min(int(max_clusters), int(np.ceil(coverage * n / b))))
+        K = max(int(n_estimators), int(n_clusters) if n_clusters else min(int(max_clusters), int(np.ceil(coverage * n / b))))
         fit_rows = np.random.default_rng([int(seed), 404]).choice(n, min(n, max(KMEANS_FIT_ROWS, 50 * K)), replace=False)
         if K > len(fit_rows):
             raise ValueError(f"local experts need at least n_estimators={n_estimators} clusters, but there are only {n} rows")

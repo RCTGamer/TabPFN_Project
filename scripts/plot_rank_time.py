@@ -11,6 +11,8 @@ one panel, filled dots for its first run and hollow ones for the others:
     python scripts/plot_rank_time.py results/tables/crumb_bench_tabarena_combined.analysis.ranks_f0.1.csv \
         --run-names E8="8 estimators" E1="1 estimator" --out results/figures/rank_vs_time_combined.png
 
+A third run with 8 estimators (the cluster-count sweep, label K) is drawn as filled diamonds with --filled K.
+
 Reads the columns method, avg_rank, ci95 and mean_total_s (wall time per run: context selection, fits, prediction).
 Our two variants with the same average rank in a panel (with 1 estimator both temperatures give the nearest expert)
 are drawn as one point at their mean time. Needs matplotlib.
@@ -40,8 +42,12 @@ NAMES = {
     "random": "Random 10%",
     "experts_full_default": "Ours, default τ",
     "experts_full": "Ours, fitted τ",
+    "experts_c4_default": "Ours, ~40 clusters",
+    "experts_c8_default": "Ours, ~80 clusters",
+    "experts_k8_default": "Ours, 8 clusters, default τ",
+    "experts_k8": "Ours, 8 clusters, fitted τ",
 }
-GROUP = {"experts_full_default": OURS, "experts_full": OURS, "crumb_paper": CRUMB}
+GROUP = {"crumb_paper": CRUMB, **{m: OURS for m in NAMES if m.startswith("experts_")}}
 # label offset in points and alignment; the y axis is inverted, so +dy moves a label towards rank 1
 PLACE = {
     "full": (9, 0, "left"),
@@ -91,10 +97,15 @@ def _style(ax) -> None:
     ax.set_xlabel("Mean wall time per run, seconds (log scale)")
 
 
-def _draw(ax, pts: list[dict], runs: list[str]) -> None:
-    """Filled dots for the first run, hollow rings for the others; a thin line joins each method's runs. The name
-    and rank label the first run's dot; the other runs' dots carry their rank only."""
+def _draw(ax, pts: list[dict], runs: list[str], filled: set[str]) -> None:
+    """Filled dots for the first run, filled diamonds for the other runs in `filled`, hollow rings for the rest; a
+    thin line joins each method's runs. A method's first point (in run order) carries its name and rank, its other
+    points their rank only."""
     order = [OTHER, CRUMB, OURS]
+    named = set()
+    for p in sorted(pts, key=lambda p: runs.index(p["run"])):
+        p["named"] = p["base"] == "merged" or p["base"] not in named
+        named.add(p["base"])
     for base in {p["base"] for p in pts}:  # ours: "merged" in one run joins both variants of the other
         mine = [p for p in pts if p["base"] == base or (p["base"] == "merged" and base.startswith("experts_full"))]
         if len({p["run"] for p in mine}) > 1:
@@ -102,22 +113,25 @@ def _draw(ax, pts: list[dict], runs: list[str]) -> None:
             ax.plot([p["time"] for p in mine], [p["rank"] for p in mine], color=mine[0]["color"], lw=1, alpha=0.5, zorder=1)
     for p in sorted(pts, key=lambda p: order.index(p["color"])):  # ours drawn last
         first = p["run"] == runs[0]
+        solid = first or p["run"] in filled
         if np.isfinite(p["ci"]):
             ax.plot([p["time"]] * 2, [p["rank"] - p["ci"], p["rank"] + p["ci"]], color=p["color"], lw=3, alpha=0.5,
                     solid_capstyle="round", zorder=2)  # fmt: skip
-        ax.scatter(p["time"], p["rank"], s=70, zorder=3, linewidth=2 if first else 2.2,
-                   color=p["color"] if first else SURFACE, edgecolor=SURFACE if first else p["color"])  # fmt: skip
+        ax.scatter(p["time"], p["rank"], s=70 if first or not solid else 60, zorder=3, linewidth=2 if solid else 2.2,
+                   marker="o" if first or not solid else "D", color=p["color"] if solid else SURFACE,
+                   edgecolor=SURFACE if solid else p["color"])  # fmt: skip
         dx, dy, ha = PLACE.get(p["base"], (9, 0, "left"))
         if len(runs) > 1:
-            dx, dy, ha = PLACE_COMBINED.get(p["base"], (dx, dy, ha)) if first else PLACE_OTHER_RUN.get(p["base"], (-9, 0, "right"))
+            dx, dy, ha = PLACE_COMBINED.get(p["base"], (dx, dy, ha)) if p["named"] else PLACE_OTHER_RUN.get(p["base"], (-9, 0, "right"))
             if p["base"] == "merged":
                 dx, dy, ha = PLACE["merged"]
-        text = f"{p['label']}  {p['rank']:.2f}" if first or p["base"] == "merged" else f"{p['rank']:.2f}"
+        text = f"{p['label']}  {p['rank']:.2f}" if p["named"] else f"{p['rank']:.2f}"
         ax.annotate(text, (p["time"], p["rank"]), xytext=(dx, dy), textcoords="offset points", ha=ha, va="center",
-                    color=INK if first or p["base"] == "merged" else INK2, fontsize=9)  # fmt: skip
+                    color=INK if p["named"] else INK2, fontsize=9)  # fmt: skip
 
 
-def plot(tables: list[pd.DataFrame], titles: list[str], out: Path, subtitle: str, run_names: dict[str, str] | None = None) -> None:
+def plot(tables: list[pd.DataFrame], titles: list[str], out: Path, subtitle: str, run_names: dict[str, str] | None = None,
+         filled: set[str] | None = None) -> None:  # fmt: skip
     plt.rcParams.update({"font.family": "sans-serif", "font.size": 10, "axes.edgecolor": AXIS, "axes.labelcolor": INK2,
                          "xtick.color": INK2, "ytick.color": INK2})  # fmt: skip
     all_pts = [_points(t) for t in tables]
@@ -131,7 +145,7 @@ def plot(tables: list[pd.DataFrame], titles: list[str], out: Path, subtitle: str
     bottoms = [p["rank"] + np.nan_to_num(p["ci"]) for pts in all_pts for p in pts]
     for ax, pts, title in zip(axes, all_pts, titles):
         _style(ax)
-        _draw(ax, pts, runs)
+        _draw(ax, pts, runs, filled or set())
         if title:
             ax.set_title(title, loc="left", color=INK, fontsize=11, fontweight="bold")
     axes[0].set_ylabel("Average rank (1 = best)")
@@ -146,8 +160,10 @@ def plot(tables: list[pd.DataFrame], titles: list[str], out: Path, subtitle: str
             for c, n in ((OURS, "Ours (mixture of contexts)"), (CRUMB, "CRUMB"), (OTHER, "Other"))]  # fmt: skip
     if combined:
         names = run_names or {}
-        keys += [Line2D([], [], marker="o", ls="", markersize=8, markerfacecolor=INK2 if i == 0 else SURFACE,
-                        markeredgecolor=SURFACE if i == 0 else INK2, markeredgewidth=2, label=names.get(r, r))
+        solid = {r for i, r in enumerate(runs) if i == 0 or r in (filled or set())}
+        keys += [Line2D([], [], marker="o" if i == 0 or r not in solid else "D", ls="", markersize=8 if i == 0 or r not in solid else 7,
+                        markerfacecolor=INK2 if r in solid else SURFACE, markeredgecolor=SURFACE if r in solid else INK2,
+                        markeredgewidth=2, label=names.get(r, r))
                  for i, r in enumerate(runs)]  # fmt: skip
     fig.legend(handles=keys, loc="upper left", ncol=len(keys), frameon=False, fontsize=9, bbox_to_anchor=(0.005, 0.9),
                handletextpad=0.2, columnspacing=1.2)  # fmt: skip
@@ -163,6 +179,8 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("ranks", nargs="+", type=Path, help="`.analysis.ranks_<budget>.csv` files, one panel each")
     ap.add_argument("--titles", nargs="+", help="panel titles (default: file names; none for one combined table)")
+    ap.add_argument("--filled", nargs="+", default=[], metavar="LABEL",
+                    help="runs of a combined table drawn as filled diamonds (default: only the first run is filled)")
     ap.add_argument("--run-names", nargs="+", default=[], metavar="LABEL=NAME",
                     help="legend names of a combined table's runs, e.g. E8='8 estimators' E1='1 estimator'")
     ap.add_argument("--out", type=Path, default=Path("results/figures/rank_vs_time.png"))
@@ -173,7 +191,7 @@ def main() -> None:
     tables = [pd.read_csv(p) for p in a.ranks]
     combined = any("@" in m for t in tables for m in t["method"])
     titles = a.titles or ([""] if combined and len(tables) == 1 else [p.name for p in a.ranks])
-    plot(tables, titles, a.out, a.subtitle, dict(kv.split("=", 1) for kv in a.run_names))
+    plot(tables, titles, a.out, a.subtitle, dict(kv.split("=", 1) for kv in a.run_names), set(a.filled))
 
 
 if __name__ == "__main__":

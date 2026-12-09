@@ -481,9 +481,10 @@ def test_expert_variants_run(tmp_path):
     assert (df.loc[df["method"].isin(rows), "flags"] == "").all()  # a row is routed by its own features only
     assert not df["value"].isna().any()
     t = read_timing(timing_path(csv))
-    for m in EXPERTS:  # one fit per centre with rows routed to it: clf pool 336 rows / 60 -> 6 centres (12 with overlap)
+    for m in EXPERTS:  # one fit per context some row uses: clf pool 336 rows / 60 -> 6 centres x coverage
         fits = t.loc[(t["method"] == m) & (t["dataset"] == "clf"), "n_fits"]
-        top = 6 * int(experiments.EXPERT_VARIANTS[m]["coverage"])
+        v = experiments.EXPERT_VARIANTS[m]
+        top = v.get("n_clusters") or 6 * int(v["coverage"])
         assert ((fits > 1) & (fits <= top)).all()
     dev = cli.analyze(csv)["dev"]
     assert dev.loc[dev["method"].isin(rows), "improvement"].notna().all()
@@ -534,3 +535,64 @@ def test_fit_gate_wide_grid_reaches_nearest_expert_routing():
     wide = cs.fit_gate(d, L, tau0=50.0, grid=cs.GATE_TAU_GRID_WIDE)
     assert narrow["tau"] == pytest.approx(0.5) and wide["tau"] < narrow["tau"] and wide["loss"] < narrow["loss"]
     assert set(np.round(np.log10(cs.GATE_TAU_GRID), 6)) <= set(np.round(np.log10(cs.GATE_TAU_GRID_WIDE), 6))
+
+
+class _ContextIdBackend:
+    """Stands in for `Context.outputs`: estimator k's logit 0 is the smallest row index of its context, so every
+    output says which context produced it."""
+
+    def __init__(self):
+        self.calls = []
+
+    def outputs(self, split, X, y, E, seed, tag, overrides=None, X_eval=None):
+        subsets = overrides["SUBSAMPLE_SAMPLES"]
+        assert len(subsets) == E
+        self.calls.append((E, seed, len(X_eval)))
+        logits = np.zeros((E, len(X_eval), 3))
+        logits[:, :, 0] = np.array([s.min() for s in subsets])[:, None]
+        return experiments.ClfOutputs(logits, 1.0, np.arange(3), {})
+
+
+@pytest.mark.parametrize("E,n_clusters", [(1, None), (4, None), (4, 4)])
+def test_expert_outputs_fit_each_context_once_in_gate_order(E, n_clusters):
+    X, y = make_synthetic(600, 5, n_classes=3, seed=3)
+    X_eval = make_synthetic(80, 5, n_classes=3, seed=4)[0]
+    split = type("S", (), {"task": "classification", "X_train": X, "y_train": y, "X_test": X_eval})()
+    plan = cs.expert_plan(X, y, 60, E, 0, "classification", weighted=True, coverage=2.0, n_clusters=n_clusters)
+    home, d = cs.expert_route(plan, X_eval)
+    fake = _ContextIdBackend()
+    out, n_fits = experiments._expert_outputs(fake, split, plan, home, "t", E, 7)
+    nb = plan.neighbours[home]
+    first_row = np.array([c.min() for c in plan.contexts])
+    np.testing.assert_array_equal(out.logits[:, :, 0], first_row[nb.T])  # slot k holds expert nb[:, k], as d does
+    assert d.shape == out.logits.shape[:2]
+    if len(plan.contexts) == E:
+        assert n_fits == 1 and fake.calls == [(E, 7, len(X_eval))]  # all contexts in one E-estimator fit
+    else:
+        assert n_fits == len(fake.calls) == len(np.unique(nb))  # each context once
+        assert all(c[0] == 1 for c in fake.calls) and sum(c[2] for c in fake.calls) == E * len(X_eval)
+        seeds = {c[1] for c in fake.calls}
+        assert seeds == {7} if E == 1 else len(seeds) == len(fake.calls)  # E = 1 keeps the seed of a per-centre fit
+
+
+def test_expert_outputs_one_estimator_match_per_centre_fits(tmp_path):
+    """With one estimator the dedupe is the same fits as one fit per centre (run 4's code), so results do not move."""
+    cfg = experiments.normalize_config(_cfg(tmp_path, ["experts_full"], n_estimators=1), "coreset")
+    ctx = experiments.Context(cfg, None)
+    split = ctx.split("clf", 0)
+    plan = cs.expert_plan(split.X_train, split.y_train, 60, 1, 0, "classification", weighted=True, coverage=2.0)
+    home, _ = cs.expert_route(plan, split.X_test)
+    new, _ = experiments._expert_outputs(ctx, split, plan, home, "new", 1, 0)
+    groups = [(np.flatnonzero(home == g), [plan.contexts[j] for j in plan.neighbours[g]]) for g in np.unique(home)]
+    old = experiments._local_outputs(cfg, ctx, split, groups, "old", 1, 0)
+    np.testing.assert_array_equal(new.logits, old.logits)
+
+
+def test_eight_cluster_experts_use_one_fit(tmp_path):
+    cfg = experiments.normalize_config(_cfg(tmp_path, ["experts_k8_default"], n_estimators=8), "coreset")
+    ctx = experiments.Context(cfg, None)
+    for name in ("clf", "reg"):
+        split = ctx.split(name, 0)
+        ctx.cost = {"fit_seconds": 0.0, "predict_seconds": 0.0, "n_fits": 0}
+        res = experiments.evaluate_coreset(cfg, ctx, split, "experts_k8_default", 60, 0)
+        assert ctx.cost["n_fits"] == 1 and np.isfinite(list(res[0][1].values())).all()

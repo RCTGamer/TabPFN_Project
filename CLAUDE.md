@@ -27,6 +27,14 @@ class-coverage swaps), not the paper's method.
   `analyze --reference <method>` ranks against another. Experts pass contexts as per-estimator row lists
   (`SUBSAMPLE_SAMPLES`); tabpfn fits each estimator's preprocessing on its own rows, only global cleaning/encoding
   (and the regression target scaling) see all training rows. The paper's methods fit on the context rows directly.
+- Expert fits (`_expert_outputs`): every context is fitted once, with one estimator and a seed of its own, and
+  predicts every row it is an expert for; with K = n_estimators clusters all contexts go into one fit. Until
+  2026-12-09 each centre had its own n_estimators fit, which fitted a context about n_estimators times: run 4's
+  8-estimator `experts_full*` times are from that code (its 1-estimator rows are unchanged by the dedupe).
+- Cluster-count sweep, `configs/crumb_bench_tabarena_k.yaml` (8 estimators, same splits): `experts_c4_default`,
+  `experts_c8_default` (about 4 N / n and 8 N / n clusters), `experts_k8_default` / `experts_k8` (8 clusters,
+  all 8 contexts per row in one fit) and `experts_full_default` again. Combine with run 4 (`--labels E8 E1 K`) and
+  plot with `--filled K`. Comparing cluster counts on TabArena is fine; picking one by these ranks makes it tuning.
 - Config options for the protocol: `test_max` (about 200 test queries), `train_max` (training-pool cap),
   `joint_seeds: true` (one seed drives split and selection), `rank_reference` (makes `analyze` print the paper's
   average-rank table and write `.analysis.ranks_<budget>.csv` and `.analysis.per_dataset_<budget>.csv`),
