@@ -76,7 +76,9 @@ def head_to_head(df: pd.DataFrame, pairs, budget_key: str) -> pd.DataFrame:
 
 
 def per_task(df: pd.DataFrame, reference: str, budget_key: str) -> pd.DataFrame:
-    ranks, _ = group_ranks(df, None, budget_key)
+    # the methods `combine` ranks: without the diagnostic rows some methods also write (`<method>+hard`, ...)
+    methods = sorted(m for m in df["method"].unique() if "+" not in m.partition("@")[0])
+    ranks, _ = group_ranks(df, methods, budget_key)
     out = []
     for task in TASKS:
         r = ranks if task == "all" else ranks[ranks.index.get_level_values("task") == task]

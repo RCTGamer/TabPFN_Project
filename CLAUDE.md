@@ -279,6 +279,31 @@ than 1e-9, GPU nondeterminism) and took 12.2 s vs 12.8 s, so the machine ran at 
 - Mean RMSE: ~80 clusters 6,607 vs CRUMB 6,095 (dominated by large-target datasets): check ranks per task.
 - The sweep compares cluster counts on TabArena; a count chosen from it is tuned on TabArena.
 
+Ours vs CRUMB directly (`scripts/crumb_checks.py`, 2026-12-18; the pairs were chosen after seeing the sweep). Each
+pair ranked on its own; datasets ahead / behind on the pair's mean rank; p = dataset-level Wilcoxon, Holm over the
+4 pairs within each task (overall / classification / regression):
+
+| pair | datasets ahead / behind (all) | p all | classification ahead / behind, p | regression ahead / behind, p |
+|---|---|---|---|---|
+| ~80 clusters@K vs crumb@E8 | 28 / 15 | 0.040 | 22 / 11, 0.0097 | 6 / 4, 1 |
+| ~40 clusters@K vs crumb@E8 | 25 / 20 | 1 | 22 / 14, 0.22 | 3 / 6, 1 |
+| ~20 clusters@K vs crumb@E8 | 23 / 20 | 1 | 22 / 8, 0.064 | 1 / 12, 0.077 |
+| ~20 clusters@E1 vs crumb@E1 (same context budget per row) | 22 / 26 | 1 | 18 / 18, 0.38 | 4 / 8, 1 |
+
+- In the joint 20-method ranking with CRUMB@E8 as the reference (Holm over 19), ~80 clusters is better over groups
+  (3.0e-4) but not over datasets (0.12); only full and knn beat CRUMB per dataset.
+- Ours is stronger on classification at every cluster count and weaker on regression with few clusters; more
+  clusters fixes regression (mean regression rank in the joint ranking: ~20 clusters 16.3, ~40 13.0, ~80 11.3,
+  CRUMB@E8 12.0; those ranks also counted the `+hard`/`+heuristic` diagnostic rows, 26 rows in all, a script bug
+  fixed since).
+- RMSE of ~80 clusters over CRUMB's per regression dataset: geometric mean 0.968 (ours 3% lower); the mean-RMSE
+  gap comes from diamonds (1.11) and miami_housing (1.09), large-target datasets. airfoil 0.70, QSAR-TID-11 0.84.
+- With one estimator and the same context budget per row, ours ties CRUMB at the same time (7.0 s) without
+  grouping the test rows (ours is not transductive).
+- The preprocessing asymmetry (our fits see all training rows in global cleaning/encoding and target scaling) is not
+  ruled out: ours is not ahead on regression, where target scaling would help most, but classification, where ours
+  wins, also gets the global encoding. Only a rerun with context-only preprocessing settles it.
+
 ### Harness checks and known issues
 
 - On the GPU server the real-model tests pass on an RTX A6000.
