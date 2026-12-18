@@ -241,6 +241,43 @@ Both runs ranked together (`cli combine --labels E8 E1`: 14 methods per group, r
 - crumb@E8, ours (all four) and crumb@E1 sit within 0.3 ranks of each other with no significant difference; ours
   with 1 estimator (7.0 to 7.2 s) matches CRUMB with 8 (25.9 s) at about a quarter of the time.
 - With 13 comparisons, ours@E8 vs micp@E8 is significant over groups (0.0016) but not over datasets (0.055).
+- Logs: the E=8 run ran 2026-12-06 11:07 to 12-08 03:38 and the E=1 run 12-08 03:45 to 13:18, so they did not
+  share the GPU and their times are comparable.
+
+### 5. `crumb_bench_tabarena_k.yaml` (2026-12-09, 8.6 h, 10 seeds per dataset): cluster-count sweep, contexts fitted once
+
+Same splits and seeds as run 4, 8 estimators, every expert context fitted once (`_expert_outputs`). Ranked with run 4
+(`combine --labels E8 E1 K`: 20 methods, ranks 1 to 20, p vs `experts_full@E8` (run 4 code), Holm over 19).
+`full@K` matches `full@E8` row for row (ranks 5.84 / 5.85, same accuracy and RMSE; at least one value differs by more
+than 1e-9, GPU nondeterminism) and took 12.2 s vs 12.8 s, so the machine ran at run 4's speed.
+
+| method | rank | seconds | fits | p vs ours@E8, run 4 (groups / datasets) |
+|---|---|---|---|---|
+| full@E8 / @E1 | 5.85 / 6.47 | 12.8 / 1.8 | 1 | better, significant |
+| knn@E8 / @E1 | 8.06 / 8.49 | 190.8 / 40.2 | 195 | better, significant |
+| experts_c8_default@K (~80 clusters) | 9.49 | 21.6 | 73 | 1.2e-7 / 0.0088 (better) |
+| experts_c4_default@K (~40 clusters) | 10.28 | 12.4 | 37 | 0.024 / 0.66 |
+| crumb_paper@E8 | 10.77 | 25.9 | 20 | 1 / 1 |
+| experts_full_default@E8 (run 4 code) | 10.78 | 21.8 | 18 | 1 / 1 |
+| experts_full_default@K (~20 clusters) | 10.88 | 7.4 | 19 | 1 / 1 |
+| experts_full(_default)@E1 | 10.94 | 7.0 to 7.2 | 18 | 1 / 1 |
+| experts_full@E8 (run 4 code) | 11.09 | 22.1 | 16 | reference |
+| crumb_paper@E1 | 11.15 | 7.0 | 20 | 1 / 1 |
+| experts_k8@K (8 clusters, fitted tau) | 11.94 | 4.0 | 1 | 0.012 / 0.13 (worse) |
+| experts_k8_default@K (8 clusters) | 12.29 | 3.2 | 1 | 7.8e-4 / 0.063 (worse) |
+| micp@E8 / @E1 | 12.40 / 12.47 | 10.4 / 2.9 | 9 | worse (datasets 0.063 / 0.13) |
+| random@E8 / @E1 | 14.86 / 15.03 | 2.1 / 1.1 | 1 | worse, significant |
+
+- More clusters is better, monotonically: about 20, 40, 80 clusters rank 10.88, 10.28, 9.49 (as run 3 found on the
+  dev datasets). The best count is the largest tried, so the gain may continue.
+- ~80 clusters ranks 1.3 ahead of CRUMB@E8 in less time (21.6 vs 25.9 s); ~40 clusters 0.5 ahead in half the time.
+  Not tested directly against CRUMB yet (`combine --reference crumb_paper@E8`). Among 0.1 N methods ours now spans
+  the rank / time front between MICP and kNN; CRUMB is off it. full@E1 still beats every 0.1 N method (6.47, 1.8 s).
+- The dedupe kept the rank (10.78 run 4 code, 10.88 now) and cut the time from 21.8 to 7.4 s.
+- 8 clusters (one fit) is about MICP's quality at about MICP@E1's time; the fitted temperature helps there (11.94 vs
+  12.29), unlike with 20 clusters in run 4.
+- Mean RMSE: ~80 clusters 6,607 vs CRUMB 6,095 (dominated by large-target datasets): check ranks per task.
+- The sweep compares cluster counts on TabArena; a count chosen from it is tuned on TabArena.
 
 ### Harness checks and known issues
 

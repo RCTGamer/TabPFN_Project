@@ -40,11 +40,11 @@ NAMES = {
     "crumb_paper": "CRUMB",
     "micp": "MICP",
     "random": "Random 10%",
-    "experts_full_default": "Ours, default τ",
-    "experts_full": "Ours, fitted τ",
+    "experts_full_default": "Ours, ~20 clusters",  # gate temperature: median heuristic unless "fitted τ"
+    "experts_full": "Ours, ~20 clusters, fitted τ",
     "experts_c4_default": "Ours, ~40 clusters",
     "experts_c8_default": "Ours, ~80 clusters",
-    "experts_k8_default": "Ours, 8 clusters, default τ",
+    "experts_k8_default": "Ours, 8 clusters",
     "experts_k8": "Ours, 8 clusters, fitted τ",
 }
 GROUP = {"crumb_paper": CRUMB, **{m: OURS for m in NAMES if m.startswith("experts_")}}
@@ -64,6 +64,9 @@ PLACE = {
 # whose rank-only labels sit left of them (the line to the first run's dot usually runs to the right)
 PLACE_COMBINED = {"knn": (-9, 9, "right"), "experts_full": (9, -10, "left"), "experts_full_default": (-9, 9, "right")}
 PLACE_OTHER_RUN = {"crumb_paper": (-9, -9, "right")}
+
+
+OVERRIDE: dict[str, tuple[float, float, str]] = {}  # --place: label position of a method's named point
 
 
 def _split(method: str) -> tuple[str, str]:
@@ -121,7 +124,9 @@ def _draw(ax, pts: list[dict], runs: list[str], filled: set[str]) -> None:
                    marker="o" if first or not solid else "D", color=p["color"] if solid else SURFACE,
                    edgecolor=SURFACE if solid else p["color"])  # fmt: skip
         dx, dy, ha = PLACE.get(p["base"], (9, 0, "left"))
-        if len(runs) > 1:
+        if p["named"] and p["base"] in OVERRIDE:
+            dx, dy, ha = OVERRIDE[p["base"]]
+        elif len(runs) > 1:
             dx, dy, ha = PLACE_COMBINED.get(p["base"], (dx, dy, ha)) if p["named"] else PLACE_OTHER_RUN.get(p["base"], (-9, 0, "right"))
             if p["base"] == "merged":
                 dx, dy, ha = PLACE["merged"]
@@ -181,6 +186,8 @@ def main() -> None:
     ap.add_argument("--titles", nargs="+", help="panel titles (default: file names; none for one combined table)")
     ap.add_argument("--filled", nargs="+", default=[], metavar="LABEL",
                     help="runs of a combined table drawn as filled diamonds (default: only the first run is filled)")
+    ap.add_argument("--place", nargs="+", default=[], metavar="METHOD=DX,DY,ALIGN",
+                    help="label offset in points and alignment for a method's named point, e.g. micp=9,-8,left")
     ap.add_argument("--run-names", nargs="+", default=[], metavar="LABEL=NAME",
                     help="legend names of a combined table's runs, e.g. E8='8 estimators' E1='1 estimator'")
     ap.add_argument("--out", type=Path, default=Path("results/figures/rank_vs_time.png"))
@@ -188,6 +195,10 @@ def main() -> None:
                     "the training rows; full context uses all of them.\nRanks by accuracy or RMSE per (dataset, seed); "
                     "bars are 95% intervals. Time covers context selection, fits and prediction.")  # fmt: skip
     a = ap.parse_args()
+    for kv in a.place:
+        m, v = kv.split("=", 1)
+        dx, dy, ha = v.split(",")
+        OVERRIDE[m] = (float(dx), float(dy), ha)
     tables = [pd.read_csv(p) for p in a.ranks]
     combined = any("@" in m for t in tables for m in t["method"])
     titles = a.titles or ([""] if combined and len(tables) == 1 else [p.name for p in a.ranks])
