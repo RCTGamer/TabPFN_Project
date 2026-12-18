@@ -1,0 +1,702 @@
+\documentclass[11pt]{article}
+
+% "preprint": names shown, page numbers on (the report must carry your name and student ID).
+% "review" would anonymise the author block; "final" is the camera-ready layout without page numbers.
+\usepackage[preprint]{acl}
+
+\usepackage{times}
+\usepackage{latexsym}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{microtype}
+\usepackage{inconsolata}
+\usepackage{graphicx}
+
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{xcolor}
+
+% Placeholders still to fill in: they print in red so none survives into the submitted PDF unnoticed.
+\newcommand{\todo}[1]{\textcolor{red}{[TODO: #1]}}
+\newcommand{\moc}{MoC}
+\newcommand{\R}{\mathbb{R}}
+\DeclareMathOperator*{\argmin}{arg\,min}
+
+\title{Mixture of Contexts: Reproducing and Extending CRUMB\\for Budgeted TabPFN Inference}
+
+\author{\todo{Your Name} \\
+  Student ID: \todo{student ID} \\
+  \todo{Course, University} \\
+  \texttt{\todo{email}}}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Prior-fitted networks such as TabPFN predict a tabular test row by attending to labelled training rows supplied as
+context, so their cost grows with the training set. Context selection keeps a fixed budget of $n = 0.1N$ rows per
+forward pass. CRUMB \citep{heredge2026crumb} groups the \emph{test} queries into clusters and selects a matching
+context per cluster by kernel herding. I reproduce CRUMB's TabArena benchmark (51 datasets, 10 seeds) on TabPFN 3.5
+with 8 and 1 ensemble members, together with its baselines (full context, per-query $k$-NN, MICP and uniform
+subsampling), and recover the published ordering. I then propose \emph{mixture of contexts} (\moc{}): it clusters
+the \emph{training} rows in a feature-importance-weighted space, builds one overlapping context per cluster, and
+blends, for each query, the predictions of the contexts nearest its home centre with a softmax gate. Unlike CRUMB,
+\moc{} never looks at other test rows, so it serves queries one at a time. With about 80 clusters \moc{} ranks
+ahead of CRUMB on 28 of 51 datasets and behind on 15 (dataset-level Wilcoxon, Holm-adjusted $p = 0.040$; the
+comparison was chosen after a cluster-count sweep). The gain comes from classification (22 vs.\ 11 datasets,
+$p = 0.0097$), and \moc{} is 17\% faster. With one ensemble member and the same context per row, \moc{} ties
+CRUMB. Full-context inference remains better and cheaper than every budgeted method at TabArena's dataset sizes.
+\end{abstract}
+
+% ------------------------------------------------------------------------------------------------------------------
+\section{Introduction}
+\label{sec:intro}
+
+Tabular foundation models based on prior-fitted networks (PFNs) \citep{muller2022transformers} solve a supervised
+task by in-context learning: the labelled training set $\mathcal{D} = \{(x_i, y_i)\}_{i=1}^N$ is passed to a
+transformer together with the test rows, and the model returns a predictive distribution $q_\theta(y \mid x,
+\mathcal{D})$ in one forward pass, without gradient updates. TabPFN
+\citep{hollmann2023tabpfn,hollmann2025accurate} and TabICL \citep{qu2025tabicl} match or beat tuned gradient-boosted
+trees on small and medium tables. Attention over the context costs $O(N^2)$ per layer, so large training sets are
+slow or do not fit in GPU memory. A common remedy is to give the model only a subset $C \subset \mathcal{D}$ of
+$n \ll N$ rows. The question is which rows to choose.
+
+Two families of answers exist. \emph{Global} selection picks one subset for all queries (uniform sampling,
+prototypes, distilled data \citep{feuer2024tunetables,jadid2026baps}). \emph{Query-dependent} selection adapts the
+context to the query: per-query $k$-nearest-neighbour retrieval \citep{thomas2024retrieval} needs one forward pass per
+query, MixturePFN's router (MICP) clusters the training rows and sends each query to the context of its nearest
+cluster \citep{xu2025mixturepfn}, and CRUMB \citep{heredge2026crumb} clusters the test queries and, per cluster,
+selects the $n$ training rows whose distribution best matches the cluster in maximum mean discrepancy (MMD). On the
+TabArena benchmark \citep{erickson2025tabarena}, CRUMB beats MICP and uniform sampling and matches per-query $k$-NN
+at about a tenth of its cost.
+
+CRUMB has a structural limitation: the context of a query depends on the \emph{other} test queries in its batch.
+It needs a batch of test rows before it can predict any of them, and a query's prediction can change with the batch
+it arrives in. This project asks two questions. (i) Do CRUMB's published results hold for a newer model, TabPFN 3.5,
+and with a single ensemble member? (ii) Can a method that routes each query by its own features alone, so that
+contexts depend only on training data and can be built once, match CRUMB?
+
+I answer (i) with an independent reimplementation of CRUMB and its four baselines under the paper's protocol
+(Section~\ref{sec:repro}), and (ii) with \emph{mixture of contexts} (\moc{}), a soft mixture of local experts
+\citep{jacobs1991adaptive} whose experts are TabPFN fits on overlapping training-side contexts
+(Section~\ref{sec:moc}). The main findings are:
+\begin{itemize}
+  \setlength\itemsep{0pt}
+  \item The published ordering, full context $>$ $k$-NN $>$ CRUMB $>$ MICP $>$ uniform, reproduces on TabPFN 3.5 with
+        both 8 and 1 ensemble members (Table~\ref{tab:repro}).
+  \item \moc{} improves monotonically with the number of clusters. With about 80 clusters it ranks ahead of CRUMB
+        overall and significantly on classification, while being faster; it ties on regression
+        (Tables~\ref{tab:main} and~\ref{tab:h2h}, Figure~\ref{fig:ranktime}).
+  \item With the same context budget per query (one ensemble member), \moc{} and CRUMB tie.
+  \item Negative findings: fitting the gate temperature on held-out rows does not help on TabArena, eight clusters are
+        no better than MICP, and full-context inference beats every budgeted method in both rank and time at
+        these dataset sizes.
+\end{itemize}
+
+% ------------------------------------------------------------------------------------------------------------------
+\section{Background and Related Work}
+\label{sec:related}
+
+\paragraph{Prior-fitted networks.}
+PFNs are transformers trained on synthetic datasets drawn from a prior to approximate the posterior predictive
+distribution \citep{muller2022transformers}. TabPFN \citep{hollmann2023tabpfn} and its successors
+\citep{hollmann2025accurate,grinsztajn2025tabpfn25,tabpfn35} and TabICL \citep{qu2025tabicl,qu2026tabiclv2} are the
+current models. TabPFN predicts with an ensemble of $E$ members (8 by default) that differ in feature and class
+permutations and preprocessing; each member is one forward pass, and their predictions are averaged. For regression
+the output is a piecewise-constant density over target bins (a ``bar distribution'').
+
+\paragraph{Scaling the context.}
+Feature-side and context-side sketching \citep{feuer2023scaling}, prompt tuning \citep{feuer2024tunetables} and
+in-context data distillation \citep{ma2024incontext} compress the training set into a small learned or selected
+context. Chunked TabPFN computes exact attention in blocks \citep{sergazinov2025chunked}. Retrieval methods give
+each query its own neighbourhood: LoCalPFN retrieves the $k$ nearest training rows per query and also fine-tunes the
+model \citep{thomas2024retrieval}, in the tradition of local learning \citep{bottou1992local} and retrieval-augmented
+tabular models \citep{gorishniy2024tabr}. MixturePFN \citep{xu2025mixturepfn} clusters the training set into
+$\lceil \gamma N / n \rceil$ clusters, builds one support set of $n$ rows per cluster and routes each query to the
+nearest centre (MICP), optionally fine-tuning one model per cluster; the CRUMB paper and this report use the routing
+without fine-tuning.
+
+\paragraph{CRUMB.}
+CRUMB \citep{heredge2026crumb} clusters the $T$ test queries into $K = 20$ groups with $k$-means++
+\citep{arthur2007kmeans} on standardised features. For each group $Q_k$ it chooses $S_k \subset \mathcal{D}$,
+$|S_k| = n$, minimising the squared MMD \citep{gretton2012kernel} between the empirical distributions of $S_k$ and
+$Q_k$ under an RBF kernel with median-heuristic bandwidth \citep{garreau2017median}, greedily by kernel herding
+\citep{chen2010herding} in a random-Fourier-feature space \citep{rahimi2007random}. One forward pass per group then
+predicts all its queries. On TabArena with TabICL-v2 it reports average ranks (5 methods, lower is better) of
+1.98 for full context, 2.88 for $k$-NN, 3.04 for CRUMB, 3.22 for MICP and 3.89 for uniform sampling, with CRUMB
+significantly better than MICP ($p_\text{adj} = 0.044$) and not distinguishable from $k$-NN.
+
+\paragraph{Concurrent work.}
+QCOC \citep{zhao2026qcoc} compresses the key--value cache of the full context into prototypes shared by all queries.
+Its baselines show the same ordering of selection methods as here (MICP $<$ CRUMB $<$ $k$-NN in accuracy on OpenML-CC18),
+and it argues that query-specific selection limits reuse across queries, which is the property \moc{} keeps. BAPS
+\citep{jadid2026baps} selects class-balanced prototypes for TabPFN on HIGGS and SUSY. LoGIC \citep{yang2026logic}
+shares one retrieved context per cluster of graph nodes, the graph analogue of CRUMB's query batching.
+
+\paragraph{Mixtures of experts.}
+A mixture of experts predicts $p(y \mid x) = \sum_k g_k(x)\, p_k(y \mid x)$ with a gate $g$ over expert models
+\citep{jacobs1991adaptive}; sparse gates select a few experts per input \citep{shazeer2017outrageously}. \moc{} is a
+mixture of experts whose experts are one frozen PFN conditioned on different contexts and whose gate is a fixed
+function of distances to cluster centres, so nothing is trained.
+
+% ------------------------------------------------------------------------------------------------------------------
+\section{Contributions of This Work}
+\label{sec:contrib}
+
+CRUMB's algorithm, its baselines' definitions, the benchmark protocol and the published numbers are from
+\citet{heredge2026crumb}; TabPFN 3.5 and TabArena are third-party. Everything else below is my own work, carried out
+in a research code base I built for these experiments:
+\begin{enumerate}
+  \setlength\itemsep{0pt}
+  \item \textbf{Independent reimplementation.} CRUMB (Algorithm 1 of the paper: test-side $k$-means, RFF herding
+        with $D = 64$ features and $B = 50$ points per greedy step), MICP, per-query $k$-NN and uniform subsampling,
+        behind a model-agnostic interface, with every open choice of the paper documented
+        (Section~\ref{sec:baselines}).
+  \item \textbf{Reproduction on a different model.} The full TabArena protocol on TabPFN 3.5 instead of TabICL-v2,
+        with 8 and with 1 ensemble members, and timing on a different GPU (Section~\ref{sec:repro}).
+  \item \textbf{A new method, \moc{}} (Section~\ref{sec:moc}): training-side clusters in a feature-importance-weighted
+        space, overlapping contexts, and a soft distance gate with a default or a held-out-fitted temperature. Its
+        components were designed in exploratory experiments on eight development datasets, of which only one
+        (houses) is in TabArena (Section~\ref{sec:dev}).
+  \item \textbf{An implementation that fits each context once}, which makes cost proportional to the number of
+        distinct contexts used, not to the number of ensemble members (Section~\ref{sec:cost}).
+  \item \textbf{New analyses}: a joint ranking of both ensemble sizes, a rank-versus-time comparison, a cluster-count
+        sweep, planned head-to-head tests against CRUMB split by task, per-dataset RMSE ratios, and a discussion of a
+        preprocessing asymmetry that could favour \moc{} (Section~\ref{sec:results}).
+\end{enumerate}
+
+% ------------------------------------------------------------------------------------------------------------------
+\section{Methodology}
+\label{sec:method}
+
+\subsection{Problem setup}
+Let $\mathcal{D} = \{(x_i, y_i)\}_{i=1}^N$ be the training pool and $x^*_1, \dots, x^*_T$ the test queries. A PFN
+with $E$ ensemble members predicts
+\begin{equation}
+  \hat p(y \mid x^*) = \frac{1}{E} \sum_{e=1}^{E} q_\theta\big(y \mid x^*, \pi_e(C_e)\big),
+  \label{eq:ensemble}
+\end{equation}
+where $C_e \subseteq \mathcal{D}$ is member $e$'s context and $\pi_e$ its preprocessing and permutation. Full context
+sets $C_e = \mathcal{D}$. A budgeted method must satisfy $|C_e| \le n$ with $n = 0.1N$. CRUMB, MICP, $k$-NN and
+uniform sampling give all members the same context, $C_e = C(x^*)$. A method is \emph{transductive} if $C(x^*)$
+depends on other test queries. Test labels are never used by any method; test features are used for routing.
+
+\subsection{CRUMB and the baselines as reimplemented}
+\label{sec:baselines}
+
+\paragraph{CRUMB.} With standardised features and one test group $Q$, the paper minimises the squared MMD between the
+empirical distributions of the selected rows $S$ and of $Q$,
+\begin{equation}
+\begin{split}
+  \mathrm{MMD}^2(S, Q) &= \tfrac{1}{n^2} \textstyle\sum_{i,i' \in S} \kappa(x_i, x_{i'}) + c_Q \\
+  &\quad - \tfrac{2}{n|Q|} \textstyle\sum_{i \in S}\sum_{j \in Q} \kappa(x_i, x^*_j),
+\end{split}
+  \label{eq:mmd}
+\end{equation}
+With the RBF kernel $\kappa(x, x') = \exp(-\lVert x - x'\rVert^2 / 2\sigma^2)$ and random Fourier features $\psi(x) = \sqrt{2/D}\cos(Wx + b)$, $W_{dj} \sim \mathcal{N}(0, \sigma^{-2})$,
+$b_d \sim \mathcal{U}[0, 2\pi]$, the kernel is $\kappa(x, x') \approx \psi(x)^\top \psi(x')$ and
+$\mathrm{MMD}^2 \approx \lVert \bar\psi_S - \bar\psi_Q \rVert^2$. Adding a row $x$ to a set $S_t$ of $t$ rows
+changes Eq.~\ref{eq:mmd}, up to terms that do not depend on $x$ ($\kappa(x, x) = 1$), by $\tfrac{1}{t+1}$ times the herding score
+\begin{equation}
+  h_t(x) = -2\,\psi(x)^\top \bar\psi_Q + \tfrac{2}{t+1}\, \psi(x)^\top \!\!\sum_{s \in S_t}\! \psi(s),
+  \label{eq:herd}
+\end{equation}
+where $c_Q$ does not depend on $S$, and each greedy step adds the $B = 50$ unselected rows with the lowest score until $|S| = n$. Choices the paper leaves
+open and that I made: features are standardised with training statistics (missing values set to the training
+median), the bandwidth $\sigma$ is the median pairwise distance of 1000 seeded training rows, and each context is
+fitted once with all $E$ members.
+
+\paragraph{Baselines.} \emph{Full context}: $C = \mathcal{D}$. \emph{Uniform}: $n$ random rows. \emph{$k$-NN}: the
+$n$ training rows nearest each query in standardised space, one fit per query. \emph{MICP}: $k$-means of the training
+rows into $\lceil N/n \rceil$ clusters ($\gamma = 1$); a cluster larger than $n$ is subsampled to $n$ rows, a smaller
+one replaced by the $n$ rows nearest its centre; each query goes to its nearest centre.
+
+\subsection{Mixture of contexts (\moc{})}
+\label{sec:moc}
+
+\paragraph{Routing space.} Let $\phi(x) \in \R^d$ be the training-fitted transform: median imputation,
+standardisation, and PCA to 50 dimensions when $d > 50$. A random forest \citep{breiman2001random} with 50 trees on
+at most 5000 training rows gives impurity importances $\pi_j$, which are mixed with uniform weights and turned into
+per-feature scales,
+\begin{equation}
+\begin{gathered}
+  \tilde\pi_j = (1 - \lambda)\frac{\pi_j}{\sum_l \pi_l} + \frac{\lambda}{d}, \\
+  s_j = \sqrt{d\,\tilde\pi_j}, \qquad z(x) = s \odot \phi(x),
+\end{gathered}
+  \label{eq:scale}
+\end{equation}
+with $\lambda = 0.1$. Then $\sum_j s_j^2 = d$, so distances keep the scale of the unweighted space, and
+$s_j^2 \ge \lambda$, so no feature is down-weighted more than tenfold. Distances
+$\lVert z(x) - z(x') \rVert^2 = \sum_j s_j^2 (\phi_j(x) - \phi_j(x'))^2$ count features by how much they predict
+$y$, so irrelevant features stop deciding which rows are ``near''. The forest sees training labels only.
+
+\paragraph{Clusters and contexts.} With a coverage factor $c$,
+\begin{equation}
+  K = \max\!\big(E,\ \min(128,\ \lceil cN/n \rceil)\big)
+  \label{eq:K}
+\end{equation}
+centres $\mu_1, \dots, \mu_K$ are found by $k$-means on at most $\max(4000, 50K)$ rows of $z(\mathcal{D})$; every
+training row joins its nearest centre, giving cells $A_k$. Since $n = 0.1N$, $c = 2, 4, 8$ give $K \approx 20, 40,
+80$, and cells hold about $n/c$ rows. The context of centre $k$ is
+\begin{equation}
+  C_k = \begin{cases}
+    \mathrm{Unif}_n(A_k) & \text{if } |A_k| \ge n,\\
+    A_k \cup \mathrm{NN}_{n - |A_k|}(\mu_k) & \text{otherwise,}
+  \end{cases}
+  \label{eq:ctx}
+\end{equation}
+where $\mathrm{Unif}_n(A)$ is $n$ rows of $A$ drawn without replacement and $\mathrm{NN}_m(\mu_k)$ the $m$ rows of
+$\mathcal{D} \setminus A_k$ nearest $\mu_k$. For classification, if a class is missing from
+$C_k$, a row of a class that has more than one row in $C_k$ (preferably outside $A_k$) is swapped for a random row of
+the missing class.
+For $c > 1$ the second case is the typical one, so $C_k$ is close to the $n$ training rows nearest $\mu_k$, and
+neighbouring contexts overlap.
+
+\paragraph{Experts per query.} Let $\mathcal{N}(k)$ be the $E$ centres nearest $\mu_k$, $k$ itself first. A query
+$x^*$ is routed by its own features to its home centre $h(x^*) = \argmin_k \lVert z(x^*) - \mu_k \rVert^2$ and
+predicted by the experts $k \in \mathcal{N}(h(x^*))$, each a single TabPFN member conditioned on $C_k$:
+\begin{equation}
+  \hat p(y \mid x^*) = \sum_{k \in \mathcal{N}(h(x^*))} g_k(x^*)\, q_\theta(y \mid x^*, \pi_k(C_k)).
+  \label{eq:moc}
+\end{equation}
+For classification the mixture is over class probabilities; for regression it is over the bar-distribution densities
+(translated to common bin borders), and the point prediction is the mixture mean. Compared with
+Eq.~\ref{eq:ensemble}, the $E$ members now see $E$ different contexts instead of one.
+
+\paragraph{Gate.} With $\delta_k(x) = \lVert z(x) - \mu_k \rVert^2$,
+\begin{equation}
+  g_k(x) = \frac{\exp(-\delta_k(x)/\tau)}{\sum_{l \in \mathcal{N}(h(x))} \exp(-\delta_l(x)/\tau)}.
+  \label{eq:gate}
+\end{equation}
+This is the posterior responsibility of component $k$ in an equal-weight Gaussian mixture with means $\mu_l$ and
+covariance $\tfrac{\tau}{2} I$, restricted to $\mathcal{N}(h(x))$: since
+$\mathcal{N}(z; \mu_k, \tfrac{\tau}{2}I) \propto \exp(-\lVert z - \mu_k \rVert^2/\tau)$ and the normalising constant
+is shared, Bayes' rule gives Eq.~\ref{eq:gate}. Hence $\tau \to 0$ recovers hard routing to the nearest expert, and
+$\tau \to \infty$ the uniform average of the $E$ local experts. \emph{Default temperature}: $\tau_0 =
+\mathrm{median}_i\, \delta_{h(x_i)}(x_i)$, the median squared distance of a training row to its own centre: an expert
+whose centre is one such distance farther from the query than the nearest centre gets $e^{-1}$ times its weight. \emph{Fitted temperature}: a slice $V$ of $\min(2000, \lfloor 0.2N \rceil)$
+training rows is held out, the plan is built on $\mathcal{D} \setminus V$, and $\tau = m\tau_0$ with $m$ on a
+61-point logarithmic grid from $10^{-4}$ to $10^{2}$ minimises the held-out negative log-likelihood of
+Eq.~\ref{eq:moc} (classification) or the squared error of its mean divided by $\mathrm{Var}(y)$ (regression).
+
+\paragraph{One ensemble member.} With $E = 1$, $\mathcal{N}(k) = \{k\}$: the gate disappears, both temperature
+variants give the same prediction, and \moc{} predicts each query from the single context of its home centre. It
+then differs from MICP in the weighted metric, in having twice as many clusters, and in contexts that extend past the
+cell (Eq.~\ref{eq:ctx}). This is the comparison in which \moc{} and CRUMB use exactly one $n$-row context per query.
+
+\paragraph{Between MICP and $k$-NN.} With $c = 1$ and hard routing, \moc{} is close to MICP. As $c$ grows, cells
+shrink, $C_k$ approaches the $n$ nearest neighbours of $\mu_k$, and $\mu_{h(x^*)}$ approaches $x^*$, so the
+context of a query approaches its own $k$-NN context. The number of contexts stays bounded by $K \le 128$,
+independent of $T$, whereas $k$-NN needs $T$ fits. Every $C_k$ depends only on $\mathcal{D}$, so \moc{} is not
+transductive: contexts can be built once and reused for any stream of queries.
+
+\subsection{Fitting each context once}
+\label{sec:cost}
+
+A context is shared by all queries for which it is an expert. In my implementation each used context $C_k$ is fitted
+exactly once, as one TabPFN member with a seed of its own, and predicts all those queries in one call; the number of
+fits is $F = \lvert \bigcup_{t} \mathcal{N}(h(x^*_t)) \rvert \le K$. If $K = E$, all contexts go into one $E$-member
+fit. An earlier version fitted every centre's $E$ experts together, which fitted each context about $E$ times; the
+8-member results of that version are marked in Table~\ref{tab:main}.
+
+A rough cost model: wall time $\approx t_\text{sel} + aF + bP$, with $F$ fits and $P$ member passes ($P = EF$ for the
+baselines, $P = F$ for \moc{}). CRUMB's two runs (20 fits; 20 or 160 passes; Table~\ref{tab:main}) give
+$a \approx 0.11$\,s and $b \approx 0.13$\,s averaged over datasets, which predicts 11.6\,s and 20.7\,s for \moc{} with
+about 40 and 80 clusters (measured 12.4\,s and 21.6\,s). The two-parameter fit is rough: it overpredicts $k$-NN by
+about 20\%. \moc{} with 80 clusters makes 73 single-member passes where
+CRUMB with 8 members makes 160, which is why it is faster despite using more contexts.
+
+\begin{algorithm}[t]
+\caption{Mixture of contexts (\moc{}), default temperature}
+\label{alg:moc}
+\small
+\begin{algorithmic}[1]
+\Require training rows $\mathcal{D}$, budget $n$, members $E$, coverage $c$, queries $x^*_{1:T}$
+\State $z \gets$ weighted transform (Eq.~\ref{eq:scale}), fitted on $\mathcal{D}$
+\State $K \gets$ Eq.~\ref{eq:K}; $\mu_{1:K} \gets k$-means of $z(\mathcal{D})$
+\For{$k = 1, \dots, K$} $C_k \gets$ Eq.~\ref{eq:ctx}; $\mathcal{N}(k) \gets E$ centres nearest $\mu_k$ \EndFor
+\State $\tau_0 \gets \mathrm{median}_i \lVert z(x_i) - \mu_{h(x_i)}\rVert^2$
+\State $\mathcal{U} \gets \bigcup_t \mathcal{N}(h(x^*_t))$ \Comment{contexts in use}
+\For{$k \in \mathcal{U}$}
+  \State fit one member on $C_k$; predict every $x^*_t$ with $k \in \mathcal{N}(h(x^*_t))$
+\EndFor
+\State \Return for each $t$: Eq.~\ref{eq:moc} with gate Eq.~\ref{eq:gate}, $\tau = \tau_0$
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Implementation}
+All methods run behind one model interface; only it imports TabPFN. Every run is seeded, and the code checks that no
+selection step reads test labels. For \moc{}, each fit receives the whole training pool together with the row list of
+each member, through TabPFN's per-member subsampling option. TabPFN's member-level preprocessing then sees only
+$C_k$, but its global steps (input cleaning, categorical encoding and, for regression, target standardisation) are
+computed on all $N$ training rows, while the baselines' fits see only their context. Section~\ref{sec:limitations}
+discusses what this may change.
+
+\begin{table*}[t]
+\centering
+\small
+\begin{tabular}{llrrcccc}
+\toprule
+Method & Members & Fits & Time (s) & Avg.\ rank & Acc\,\% & RMSE & $p$ vs.\ CRUMB$_8$ \\
+\midrule
+Full context            & 8 & 1     & 12.8  & \textbf{5.85} $\pm$ 0.38 & 88.94 & 5713 & $4\!\times\!10^{-7}$ (better) \\
+Full context            & 1 & 1     & 1.8   & 6.47 $\pm$ 0.41 & 88.86 & 5763 & $9\!\times\!10^{-7}$ (better) \\
+$k$-NN                  & 8 & 195   & 190.8 & 8.06 $\pm$ 0.40 & 88.41 & 6054 & $2\!\times\!10^{-4}$ (better) \\
+$k$-NN                  & 1 & 195   & 40.2  & 8.49 $\pm$ 0.40 & 88.33 & 6172 & 0.002 (better) \\
+\moc{}, $\sim$80 clusters & 8$^\dagger$ & 73 & 21.6 & \textbf{9.49} $\pm$ 0.37 & 88.29 & 6607 & 0.12 \\
+\moc{}, $\sim$40 clusters & 8$^\dagger$ & 37 & 12.4 & 10.28 $\pm$ 0.39 & 88.17 & 6496 & 1 \\
+CRUMB                   & 8 & 20    & 25.9  & 10.77 $\pm$ 0.42 & 87.73 & 6095 & reference \\
+\moc{}, $\sim$20 clusters, old fits$^\ddagger$ & 8$^\dagger$ & 18 & 21.8 & 10.78 $\pm$ 0.36 & 88.13 & 6664 & 1 \\
+\moc{}, $\sim$20 clusters & 8$^\dagger$ & 19 & 7.4  & 10.88 $\pm$ 0.39 & 88.14 & 6682 & 1 \\
+\moc{}, $\sim$20 clusters (either $\tau$)$^\S$ & 1 & 18 & 7.0 & 10.94 $\pm$ 0.41 & 87.97 & 6583 & 1 \\
+\moc{}, $\sim$20 cl., fitted $\tau$, old fits$^\ddagger$ & 8$^\dagger$ & 16 & 22.1 & 11.09 $\pm$ 0.41 & 87.97 & 6575 & 1 \\
+CRUMB                   & 1 & 20    & 7.0   & 11.15 $\pm$ 0.42 & 87.63 & 6069 & 0.17 \\
+\moc{}, 8 clusters, fitted $\tau$ & 8$^\dagger$ & 1 & 4.0 & 11.94 $\pm$ 0.40 & 87.62 & 6503 & 0.22 \\
+\moc{}, 8 clusters      & 8$^\dagger$ & 1 & 3.2   & 12.29 $\pm$ 0.43 & 87.61 & 6885 & 0.12 \\
+MICP                    & 8 & 9.4   & 10.4  & 12.40 $\pm$ 0.44 & 87.46 & 7386 & 0.014 (worse) \\
+MICP                    & 1 & 9.4   & 2.9   & 12.47 $\pm$ 0.45 & 87.40 & 7371 & 0.018 (worse) \\
+Uniform                 & 8 & 1     & 2.1   & 14.86 $\pm$ 0.46 & 86.19 & 7608 & $2\!\times\!10^{-7}$ (worse) \\
+Uniform                 & 1 & 1     & 1.1   & 15.03 $\pm$ 0.47 & 86.12 & 7480 & $3\!\times\!10^{-7}$ (worse) \\
+\bottomrule
+\end{tabular}
+\caption{All configurations ranked jointly within each of the 510 (dataset, seed) groups (ranks 1--20; lower is
+better; $\pm$ is a 95\% interval). Fits: mean model fits per group. Acc: mean over classification groups; RMSE: mean
+over regression groups (dominated by large-target datasets). $p$: dataset-level Wilcoxon test against CRUMB with 8
+members, Holm over 19 comparisons. \moc{} uses the default temperature unless marked.
+$^\dagger$One member per context, $E = 8$ contexts per query.
+$^\ddagger$Earlier implementation that fitted each context about 8 times (Section~\ref{sec:cost}).
+$^\S$Both temperature variants give identical predictions and count as two configurations in the ranking.
+Full context was also run a second time in run~C (rank 5.84, 12.2\,s), which is the twentieth configuration and is
+not shown.}
+\label{tab:main}
+\end{table*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.92\linewidth]{figures/rank_vs_time.pdf}
+\caption{Average rank (Table~\ref{tab:main}) against mean wall time per run, log scale. ``Ours'' is \moc{}. Filled circles: 8 members;
+hollow circles: 1 member; diamonds: \moc{} with each context fitted once (8 contexts per query). Lines join a method's
+two ensemble sizes; bars are 95\% intervals. With one member, both \moc{} temperatures coincide (``either
+$\tau$''). The 8-cluster variant with a fitted temperature (rank 11.94, 4.0\,s) is omitted for legibility.}
+\label{fig:ranktime}
+\end{figure*}
+
+% ------------------------------------------------------------------------------------------------------------------
+\section{Experimental Setup}
+\label{sec:setup}
+
+\paragraph{Data.} The 51 TabArena datasets \citep{erickson2025tabarena} (38 classification, 13 regression; listed in
+Appendix~\ref{app:data}), loaded from OpenML \citep{vanschoren2014openml} with the dataset ids and targets of the
+\texttt{tabarena} 0.1.0 metadata.
+
+\paragraph{Protocol (CRUMB's).} Each seed $s \in \{0, \dots, 9\}$ draws an 80/20 split; the training pool is capped
+at 100{,}000 rows and the test set at 200 queries, both uniformly; the same seed drives all selection randomness.
+Budgeted methods get $n = 0.1N$ rows per context; CRUMB uses $K = 20$ test clusters, MICP $\gamma = 1$.
+
+\paragraph{Model and hardware.} TabPFN 3.5 (Python package \texttt{tabpfn} 9.0.0) \citep{tabpfn35} with default
+settings, on one NVIDIA RTX A6000 (48\,GB). Run~A uses $E = 8$ (the default), run~B $E = 1$, run~C ($E = 8$) the
+\moc{} cluster sweep with each context fitted once; full context is repeated in run~C as a check. The runs did not
+overlap on the GPU. Time is mean wall-clock seconds per (dataset, seed), including context selection, fitting and
+prediction.
+
+\paragraph{Evaluation.} Following CRUMB, all configurations are ranked within each (dataset, seed) group by accuracy
+(classification) or RMSE (regression), ties sharing the average rank; Table~\ref{tab:main} ranks all 20
+configurations of the three runs jointly. Differences to a reference are tested with the Wilcoxon signed-rank test
+\citep{wilcoxon1945individual} with Holm correction \citep{holm1979simple}. CRUMB tests over the 510 (dataset, seed)
+groups; because seeds of one dataset are not independent, I report the test over the 51 per-dataset mean ranks as
+primary \citep{demsar2006statistical}.
+
+% ------------------------------------------------------------------------------------------------------------------
+\section{Results and Discussion}
+\label{sec:results}
+
+\subsection{Reproduction of CRUMB}
+\label{sec:repro}
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{lccccc}
+\toprule
+& \multicolumn{2}{c}{Published} & \multicolumn{3}{c}{This work, TabPFN 3.5} \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-6}
+Method & Rank & Acc\,\% & Rank & Acc\,\% & Acc\,\% \\
+& \multicolumn{2}{c}{TabICL-v2} & $E{=}8$ & $E{=}8$ & $E{=}1$ \\
+\midrule
+Full context & 1.98 & 88.50 & \todo{} & 88.94 & 88.86 \\
+$k$-NN       & 2.88 & 87.56 & \todo{} & 88.41 & 88.33 \\
+CRUMB        & 3.04 & 87.31 & \todo{} & 87.73 & 87.63 \\
+MICP         & 3.22 & 87.18 & \todo{} & 87.46 & 87.40 \\
+Uniform      & 3.89 & 85.89 & \todo{} & 86.19 & 86.12 \\
+\bottomrule
+\end{tabular}
+% TODO: the 5-method ranks need one command on the server (see the README in this folder); they are not in any of
+% the tables produced so far, which also rank our methods.
+\caption{CRUMB's TabArena results \citep[Table~1, TabICL-v2]{heredge2026crumb} next to this reproduction.
+Ranks among the five methods (lower is better); accuracy is the mean over the 38 classification datasets
+and 10 seeds.}
+\label{tab:repro}
+\end{table}
+
+Table~\ref{tab:repro} compares the reproduction with the published results. Mean accuracy follows the published
+order exactly with both ensemble sizes, and TabPFN 3.5 is 0.3 to 0.9 points more accurate than TabICL-v2 for every
+method. In the joint ranking of Table~\ref{tab:main} the order of the five methods is also the published one with
+both $E = 8$ and $E = 1$. Two differences stand out. (i) $k$-NN is significantly better than CRUMB here (dataset-level
+$p_\text{Holm} = 1.9 \times 10^{-4}$ with 8 members), whereas the paper found no significant difference on TabArena
+($p_\text{adj} = 0.135$); QCOC's independent comparison also puts $k$-NN ahead of CRUMB \citep{zhao2026qcoc}. (ii)
+Timing: the paper measures $k$-NN at $8.1\times$ CRUMB's end-to-end time (TabICL-v2, A100); here it is $7.4\times$
+with 8 members and $5.7\times$ with 1. Full context took 1.3\,s on average in the paper; here 12.8\,s with 8 members
+and 1.8\,s with 1. Both setups agree that full context is cheaper than CRUMB at TabArena sizes.
+
+\subsection{Main comparison}
+
+
+
+Table~\ref{tab:main} and Figure~\ref{fig:ranktime} rank every configuration together. Among methods restricted to
+$n = 0.1N$ rows per context, \moc{} with about 80 clusters ranks best (9.49), ahead of CRUMB with 8 members (10.77),
+at 83\% of CRUMB's time; with about 40 clusters it is still ahead (10.28) at half the time. Among the budgeted methods, these two
+settings and \moc{} with 20 clusters form the rank--time front between MICP and $k$-NN; CRUMB with 8 members is
+dominated by \moc{} with 40 clusters, which ranks better in half the time. In this
+20-way comparison only full context and $k$-NN differ significantly from CRUMB at the dataset level: \moc{} with 80
+clusters reaches $p = 0.012$ before and $0.12$ after correction for 19 comparisons (over (dataset, seed) groups, as in
+the CRUMB paper, it is $3 \times 10^{-4}$). Its mean accuracy (88.29\%) is 0.56 points above CRUMB's.
+
+The more important observation is negative for the whole setting: full context with a single member (rank 6.47,
+1.8\,s) beats every budgeted method in rank and is faster than all of them except uniform sampling with one member. Context
+selection pays off only when the training set is too large for full context, which TabArena's datasets (at most
+100k rows after capping) are not; the CRUMB paper makes the same point and restricts its timing claims to $N$ up to
+$10^6$.
+
+\begin{table*}[t]
+\centering
+\small
+\begin{tabular}{lccccccccc}
+\toprule
+Dataset & Random & 8 cl. & $\sim N/n$ cl. & +weight & +overlap & \moc{} & \moc{} hard & \moc{} $\tau_0$ & Full \\
+\midrule
+electricity  & 0.369 & 0.228 & 0.128 & 0.127 & 0.109 & 0.107 & 0.109 & 0.139 & 0.077 \\
+jungle\_chess & 0.331 & 0.260 & 0.167 & 0.159 & 0.149 & 0.149 & 0.151 & 0.187 & 0.113 \\
+jannis       & 0.718 & 0.707 & 0.680 & 0.668 & 0.682 & 0.664 & 0.676 & 0.687 & 0.577 \\
+higgs        & 0.551 & 0.553 & 0.544 & 0.542 & 0.542 & 0.540 & 0.548 & 0.544 & 0.500 \\
+house\_16H$^\ast$ & 30{,}735 & 29{,}439 & 29{,}157 & 28{,}721 & 28{,}435 & 28{,}052 & 28{,}273 & 28{,}669 & 25{,}237 \\
+fried$^\ast$ & 1.005 & 1.018 & 1.023 & 1.025 & 1.023 & 1.018 & 1.035 & 1.020 & 0.999 \\
+\bottomrule
+\end{tabular}
+\caption{Exploratory design study on development datasets (3 seeds; 8 members, 1024-row contexts; log loss for
+classification, RMSE for the regression datasets marked $^\ast$; lower is better). Random: 8 random contexts. 8 cl.: 8 training clusters with a
+fitted gate. $\sim N/n$ cl.: about $N/1024$ clusters ($c = 1$), fitted gate. +weight: that with Eq.~\ref{eq:scale}; +overlap: that
+with $c = 2$ instead (each added alone). \moc{}: both. Hard: nearest expert only. $\tau_0$: default temperature, same experts.}
+\label{tab:dev}
+\end{table*}
+
+\subsection{Head-to-head against CRUMB}
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{3.2pt}
+\begin{tabular}{lcccccc}
+\toprule
+& \multicolumn{2}{c}{All (51)} & \multicolumn{2}{c}{Classif.\ (38)} & \multicolumn{2}{c}{Regr.\ (13)} \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-5} \cmidrule(lr){6-7}
+Pair & W/L & $p$ & W/L & $p$ & W/L & $p$ \\
+\midrule
+80 vs.\ C$_8$ & \textbf{28/15} & \textbf{.040} & \textbf{22/11} & \textbf{.010} & 6/4 & 1 \\
+40 vs.\ C$_8$ & 25/20 & 1 & 22/14 & .22 & 3/6 & 1 \\
+20 vs.\ C$_8$ & 23/20 & 1 & 22/8 & .064 & 1/12 & .077 \\
+20 vs.\ C$_1$ & 22/26 & 1 & 18/18 & .38 & 4/8 & 1 \\
+\bottomrule
+\end{tabular}
+\caption{Pairwise comparisons of \moc{} (about 80, 40 or 20 clusters) with CRUMB with 8 (C$_8$) or 1 (C$_1$)
+members; the last pair uses one member for both. Each pair is ranked on its own. W/L: datasets on which \moc{} has
+the better / worse mean rank. $p$: dataset-level Wilcoxon test, Holm-adjusted over the four pairs within each
+column. The pairs were chosen after seeing the cluster-count sweep.}
+\label{tab:h2h}
+\end{table}
+
+A comparison against CRUMB is what a paper on \moc{} would claim, so Table~\ref{tab:h2h} tests four planned pairs
+directly. \moc{} with about 80 clusters is better on 28 datasets and worse on 15 ($p = 0.040$ after Holm over the
+four pairs); over the 510 groups it wins 232, ties 121 and loses 157. The advantage is entirely on classification
+(22 vs.\ 11 datasets, $p = 0.010$); on regression the two tie (6 vs.\ 4, and 65 wins against 65 losses over groups).
+This $p$ value should be read with care: the 80-cluster setting is the best of a sweep run on the same benchmark, and
+the pairs were fixed after the sweep.
+
+The last row is the strictly budget-matched comparison: with one member, each query in both methods is predicted
+from one $n$-row context. There \moc{} and CRUMB tie (22 vs.\ 26 datasets, $p = 1$), at the same time (7.0\,s). The
+advantage of \moc{} with 8 members therefore comes from conditioning each query on 8 different nearby contexts
+(up to $0.8N$ distinct rows) rather than on one context seen by 8 members. Per member pass both use $n$ rows, so
+compute is comparable, but the information is not.
+
+\subsection{Number of clusters and the temperature}
+
+Rank improves monotonically with the number of clusters: 10.88, 10.28 and 9.49 for about 20, 40 and 80 clusters
+(Table~\ref{tab:main}), and the largest setting tried is the best, so the trend may continue. This agrees with the
+interpretation that \moc{} moves from MICP towards $k$-NN as clusters shrink (Section~\ref{sec:moc}): MICP has 10
+clusters and ranks 12.40; $k$-NN, one context per query, ranks 8.06. Eight clusters, where all 8 contexts go into one
+fit, is cheap (3.2\,s) but only matches MICP (12.29 vs.\ 12.40).
+
+Fitting the temperature on held-out rows did not help with 20 clusters (11.09 vs.\ 10.78 for the default, same old
+fitting code): the held-out slice removes up to 20\% of the rows the contexts can use. It helped with 8 clusters
+(11.94 vs.\ 12.29), where the gate matters more because each query blends all 8 broad contexts. The default
+median-heuristic temperature is therefore the recommended setting. Removing duplicate fits kept the rank (10.78 to
+10.88, a change of seeds) and cut the time from 21.8\,s to 7.4\,s.
+
+\subsection{Classification versus regression}
+\label{sec:regression}
+
+\moc{}'s mean RMSE is higher than CRUMB's (6607 vs.\ 6095 with 80 clusters) although its rank is better, because mean
+RMSE is dominated by datasets with large targets. Per regression dataset, the ratio of \moc{}'s mean RMSE to CRUMB's
+has a geometric mean of 0.968 (\moc{} 3\% lower; Table~\ref{tab:rmse} in the appendix). \moc{} is clearly better
+on airfoil\_self\_noise (0.70) and QSAR-TID-11 (0.84) and worse on diamonds (1.11) and miami\_housing (1.09), the two
+datasets that decide the mean. With 20 clusters \moc{} is worse than CRUMB on 12 of 13 regression datasets; more
+clusters remove that gap, which suggests regression needs more local contexts than classification.
+
+\subsection{Design study on development datasets}
+\label{sec:dev}
+
+
+The components of \moc{} were chosen on eight development datasets before TabArena was run
+(Table~\ref{tab:dev}, the six larger ones). The number of clusters is the largest effect (electricity: 0.228 with 8
+clusters, 0.128 with about $N/n$); overlap adds 11--15\% on electricity and jungle\_chess, and weighting 1.5--5\% on
+jungle\_chess, jannis and house\_16H. The soft gate beats hard routing on all six, by 1--2\%. On these datasets the
+fitted temperature beat the default one by up to 23\%, which TabArena did not confirm. On fried, which sits at its
+noise floor (full context gains 0.6\% over random), no method helps. Earlier exploratory runs on these datasets gave
+further negative results: given equal time, more context beats more ensemble members; random-like variants of
+per-member contexts (partitions, stratified, representative samples) all equal plain random contexts; farthest-point
+($k$-center) contexts hurt everywhere, because they over-sample outliers; and duplicating or bootstrapping the
+training rows to inflate the context did not improve on full context.
+
+% ------------------------------------------------------------------------------------------------------------------
+\section{Conclusion}
+\label{sec:conclusion}
+
+CRUMB's published TabArena ordering reproduces on TabPFN 3.5 with 8 and 1 ensemble members, with one difference:
+per-query $k$-NN is significantly better than CRUMB here. Mixture of contexts, a training-side alternative that
+routes each query by its own features, ranks ahead of CRUMB with about 80 clusters, significantly on classification,
+in less time, and without needing a batch of test queries. With the same single context per query, the two methods
+tie, so the gain comes from blending several nearby contexts. The cluster count trades time for accuracy, and more
+clusters were better throughout. At TabArena's sizes, however, full context with one member is better and faster than
+every budgeted method, so the practical case for context selection, CRUMB's included, lies in larger data than
+tested here.
+
+\section*{Limitations}
+\label{sec:limitations}
+
+\begin{itemize}
+  \setlength\itemsep{0pt}
+  \item \textbf{Tuning on the test benchmark.} The cluster count was chosen from a sweep on TabArena itself. The
+        direction (more clusters are better) was predicted by the development study, but the margin over CRUMB with
+        80 clusters, $p = 0.040$, is post hoc. A clean claim needs a held-out benchmark.
+  \item \textbf{Preprocessing asymmetry.} \moc{}'s fits compute TabPFN's global preprocessing on all $N$ training
+        rows, the baselines' on their $n$-row context only. \moc{} does not win on regression, where global target
+        standardisation would help most, which is reassuring, but classification, where it wins, also benefits from
+        global encoding. A rerun with matched preprocessing is needed to rule this out.
+  \item \textbf{Different information per query.} With 8 members, \moc{} conditions a query on 8 contexts, CRUMB on one.
+        Both use 8 passes over $n$ rows, but they are not matched in the rows they see; the 1-member comparison is.
+  \item \textbf{Scope.} One model (TabPFN 3.5), one GPU, datasets of at most 100k training rows and about 200 test
+        queries per seed. The regime where context selection is needed ($N \ge 10^6$) and the small-batch regime where
+        CRUMB's test clustering should suffer were not tested.
+  \item \textbf{Statistics.} Seeds of one dataset share data, so the group-level tests overstate the evidence; I
+        report the dataset-level tests as primary.
+  \item \textbf{Reimplementation.} CRUMB and MICP are my reimplementations from the paper's description, with the
+        open choices listed in Section~\ref{sec:baselines}; small differences from the authors' code are possible.
+\end{itemize}
+
+% Course policies often require disclosing AI assistance; adapt or remove:
+% \section*{Acknowledgments}
+% Code and text were developed with the help of an AI coding assistant (Claude Code).
+
+\bibliography{custom}
+
+\appendix
+
+\section{Regression RMSE ratios}
+\label{app:rmse}
+
+\begin{table}[h]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lcccc}
+\toprule
+Dataset & 80 cl. & 40 cl. & 20 cl. & 20, $E{=}1$ \\
+\midrule
+Another-...-Fiat-500            & 1.008 & 1.024 & 1.039 & 1.021 \\
+Food\_Delivery\_Time            & 1.014 & 1.014 & 1.014 & 1.013 \\
+QSAR-TID-11                     & 0.838 & 0.921 & 1.011 & 0.829 \\
+QSAR\_fish\_toxicity            & 0.998 & 1.008 & 1.021 & 1.034 \\
+airfoil\_self\_noise            & 0.699 & 0.726 & 0.772 & 0.749 \\
+concrete\_compressive\_str. & 0.926 & 0.944 & 1.037 & 0.965 \\
+diamonds                        & 1.106 & 1.123 & 1.127 & 1.114 \\
+healthcare\_insurance\_exp. & 1.002 & 1.003 & 1.009 & 1.033 \\
+houses                          & 1.003 & 1.022 & 1.016 & 1.036 \\
+miami\_housing                  & 1.090 & 1.070 & 1.102 & 1.088 \\
+physiochemical\_protein         & 0.989 & 0.990 & 1.011 & 1.008 \\
+superconductivity               & 1.000 & 1.023 & 1.059 & 0.952 \\
+wine\_quality                   & 0.989 & 1.008 & 1.021 & 0.989 \\
+\midrule
+Geometric mean                  & 0.968 & 0.986 & 1.015 & 0.982 \\
+\bottomrule
+\end{tabular}
+\caption{Mean RMSE of \moc{} divided by CRUMB's per regression dataset (below 1: \moc{} better), each pair over
+the same 10 seeds. The first three columns compare against CRUMB with 8 members, the last against CRUMB with 1.}
+\label{tab:rmse}
+\end{table}
+
+\section{Datasets}
+\label{app:data}
+
+{\raggedright\small
+
+\textbf{Classification (38):} APSFailure, Amazon\_employee\_access, Bank\_Customer\_Churn, Bioresponse, Diabetes130US,
+E-CommereShippingData, Fitness\_Club, GiveMeSomeCredit, HR\_Analytics\_Job\_Change\_of\_Data\_Scientists,
+Is-this-a-good-customer, MIC, Marketing\_Campaign, NATICUSdroid, SDSS17, anneal, bank-marketing,
+blood-transfusion-service-center, churn, coil2000\_insurance\_policies, credit-g, credit\_card\_clients\_default,
+customer\_satisfaction\_in\_airline, diabetes, hazelnut-spread-contaminant-detection, heloc, hiva\_agnostic,
+in\_vehicle\_coupon\_recommendation, jm1, kddcup09\_appetency, maternal\_health\_risk, online\_shoppers\_intention,
+polish\_companies\_bankruptcy, qsar-biodeg, seismic-bumps, splice, students\_dropout\_and\_academic\_success,
+taiwanese\_bankruptcy\_prediction, website\_phishing.
+
+\textbf{Regression (13):} Another-Dataset-on-used-Fiat-500, Food\_Delivery\_Time, QSAR-TID-11, QSAR\_fish\_toxicity,
+airfoil\_self\_noise, concrete\_compressive\_strength, diamonds, healthcare\_insurance\_expenses, houses,
+miami\_housing, physiochemical\_protein, superconductivity, wine\_quality.
+
+\textbf{Development datasets} (design study only): electricity, houses, phoneme, higgs, jungle\_chess, jannis,
+house\_16H, fried.
+\par}
+
+\section{Settings}
+\label{app:settings}
+
+\begin{table}[h]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{l>{\raggedright\arraybackslash}p{3.9cm}}
+\toprule
+Setting & Value \\
+\midrule
+Context budget & $n = 0.1N$ \\
+Test queries; training cap & $\le 200$; $\le 100{,}000$ \\
+Seeds & 10 (split and selection) \\
+CRUMB & $K = 20$, $D = 64$, $B = 50$ \\
+MICP & $\gamma = 1$ ($\lceil N/n \rceil$ clusters) \\
+\moc{} coverage $c$ & 2, 4, 8 ($K \approx 20, 40, 80$) \\
+\moc{} max.\ clusters & 128 \\
+\moc{} weighting & 50 trees, $\le 5000$ rows, $\lambda = 0.1$ \\
+\moc{} routing space & PCA to $\le 50$ dimensions \\
+\moc{} $k$-means & $\le \max(4000, 50K)$ rows, 3 inits \\
+Fitted $\tau$ & $\min(2000, 0.2N)$ held out; 61 values \\
+Model & TabPFN 3.5, default settings \\
+\bottomrule
+\end{tabular}
+\caption{Settings used in all TabArena runs.}
+\label{tab:settings}
+\end{table}
+
+\end{document}

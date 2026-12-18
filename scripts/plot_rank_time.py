@@ -136,14 +136,16 @@ def _draw(ax, pts: list[dict], runs: list[str], filled: set[str]) -> None:
 
 
 def plot(tables: list[pd.DataFrame], titles: list[str], out: Path, subtitle: str, run_names: dict[str, str] | None = None,
-         filled: set[str] | None = None) -> None:  # fmt: skip
+         filled: set[str] | None = None, paper: bool = False) -> None:  # fmt: skip
+    """`paper`: no title or subtitle (the caption says it) and a size that fits a two-column page's full width."""
     plt.rcParams.update({"font.family": "sans-serif", "font.size": 10, "axes.edgecolor": AXIS, "axes.labelcolor": INK2,
                          "xtick.color": INK2, "ytick.color": INK2})  # fmt: skip
     all_pts = [_points(t) for t in tables]
     runs = list(dict.fromkeys(p["run"] for pts in all_pts for p in pts))
     combined = len(runs) > 1
     width = 9.0 if combined else 5.4 * len(tables)
-    fig, axes = plt.subplots(1, len(tables), figsize=(width, 6.0 if combined else 5.0), sharey=True, sharex=True)
+    size = (7.0, 4.4) if paper else (width, 6.0 if combined else 5.0)
+    fig, axes = plt.subplots(1, len(tables), figsize=size, sharey=True, sharex=True)
     axes = np.atleast_1d(axes)
     times = [p["time"] for pts in all_pts for p in pts]
     tops = [p["rank"] - np.nan_to_num(p["ci"]) for pts in all_pts for p in pts]
@@ -170,11 +172,14 @@ def plot(tables: list[pd.DataFrame], titles: list[str], out: Path, subtitle: str
                         markerfacecolor=INK2 if r in solid else SURFACE, markeredgecolor=SURFACE if r in solid else INK2,
                         markeredgewidth=2, label=names.get(r, r))
                  for i, r in enumerate(runs)]  # fmt: skip
-    fig.legend(handles=keys, loc="upper left", ncol=len(keys), frameon=False, fontsize=9, bbox_to_anchor=(0.005, 0.9),
-               handletextpad=0.2, columnspacing=1.2)  # fmt: skip
-    fig.suptitle("Average rank vs. time per run", x=0.01, y=0.985, ha="left", color=INK, fontsize=13, fontweight="bold")
-    fig.text(0.01, 0.945, subtitle, ha="left", va="top", color=INK2, fontsize=9)
-    fig.tight_layout(rect=(0, 0, 1, 0.9))
+    fig.legend(handles=keys, loc="upper left", ncol=len(keys) if not paper else 3, frameon=False, fontsize=9 if not paper else 8,
+               bbox_to_anchor=(0.005, 0.9 if not paper else 1.0), handletextpad=0.2, columnspacing=1.2)  # fmt: skip
+    if paper:
+        fig.tight_layout(rect=(0, 0, 1, 0.91))
+    else:
+        fig.suptitle("Average rank vs. time per run", x=0.01, y=0.985, ha="left", color=INK, fontsize=13, fontweight="bold")
+        fig.text(0.01, 0.945, subtitle, ha="left", va="top", color=INK2, fontsize=9)
+        fig.tight_layout(rect=(0, 0, 1, 0.9))
     out.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out, dpi=200, facecolor=SURFACE)
     print(f"wrote {out}")
@@ -194,6 +199,7 @@ def main() -> None:
     ap.add_argument("--subtitle", default="51 TabArena datasets × 10 seeds on TabPFN 3.5 (one RTX A6000). Contexts hold 10% of "
                     "the training rows; full context uses all of them.\nRanks by accuracy or RMSE per (dataset, seed); "
                     "bars are 95% intervals. Time covers context selection, fits and prediction.")  # fmt: skip
+    ap.add_argument("--paper", action="store_true", help="no title or subtitle, sized for a paper's full text width")
     a = ap.parse_args()
     for kv in a.place:
         m, v = kv.split("=", 1)
@@ -202,7 +208,7 @@ def main() -> None:
     tables = [pd.read_csv(p) for p in a.ranks]
     combined = any("@" in m for t in tables for m in t["method"])
     titles = a.titles or ([""] if combined and len(tables) == 1 else [p.name for p in a.ranks])
-    plot(tables, titles, a.out, a.subtitle, dict(kv.split("=", 1) for kv in a.run_names), set(a.filled))
+    plot(tables, titles, a.out, a.subtitle, dict(kv.split("=", 1) for kv in a.run_names), set(a.filled), a.paper)
 
 
 if __name__ == "__main__":

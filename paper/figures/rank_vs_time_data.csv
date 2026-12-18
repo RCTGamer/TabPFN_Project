@@ -1,0 +1,17 @@
+method,avg_rank,ci95,mean_total_s
+full@E8,5.848,0.3839,12.81
+full@E1,6.474,0.4101,1.821
+knn@E8,8.062,0.3964,190.8
+knn@E1,8.488,0.4013,40.18
+experts_c8_default@K,9.493,0.3724,21.63
+experts_c4_default@K,10.28,0.3927,12.43
+crumb_paper@E8,10.77,0.4219,25.92
+experts_full_default@K,10.88,0.3893,7.411
+experts_full_default@E1,10.94,0.4073,7.049
+experts_full@E1,10.94,0.4073,7.213
+crumb_paper@E1,11.15,0.4195,7.002
+experts_k8_default@K,12.29,0.4348,3.155
+micp@E8,12.4,0.4371,10.36
+micp@E1,12.47,0.4534,2.874
+random@E8,14.86,0.4634,2.12
+random@E1,15.03,0.4676,1.103
