@@ -25,10 +25,11 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from crumb_checks import RUNS, head_to_head  # noqa: E402
-from tabpfn_lab.experiments import meta_path, read_results, read_timing, timing_path  # noqa: E402
-from tabpfn_lab.ranking import rank_table  # noqa: E402
-from tabpfn_lab.stats import holm  # noqa: E402
+from crumb_checks import RUNS, head_to_head
+
+from tabpfn_lab.experiments import meta_path, read_results, read_timing, timing_path
+from tabpfn_lab.ranking import rank_table
+from tabpfn_lab.stats import holm
 
 REFERENCE = "crumb_paper@E8"
 MAIN = [  # report name: configuration
@@ -97,7 +98,7 @@ def main(argv=None) -> None:
     if missing:
         raise SystemExit(f"configurations not in these runs: {missing}")
 
-    names = dict((m, n) for n, m in MAIN)
+    names = {m: n for n, m in MAIN}
     main_t, info = rank_table(df, REFERENCE, [m for _, m in MAIN], a.budget, timing)
     main_t.insert(0, "name", main_t["method"].map(names))
     show(f"1. main table: {len(MAIN)} configurations ranked together (1 to {len(MAIN)}), reference {REFERENCE}",
